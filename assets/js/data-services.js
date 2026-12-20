@@ -10,7 +10,7 @@
     let mainDb = null;
     let legacyDb = null;
     let initPromise = null;
-    // 恢复提交后立即刷新，期间不再写回页面中的旧状态。
+    // 读取失败或恢复提交后，阻止页面把空数据或旧状态写回。
     let writesPaused = false;
 
     const openAppDB = (name, version = DB_VERSION) => new Promise((resolve, reject) => {
@@ -326,6 +326,7 @@
         getStorageLogicalKey,
         initDB,
         isDatabaseClosingError,
+        pauseWrites: () => { writesPaused = true; },
         prepareListSave,
         readStorageKeys,
         saveUsageRecord: record => dbWrite(store => {

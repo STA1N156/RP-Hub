@@ -1177,7 +1177,7 @@ const app = createApp({
         let _classicMemoriesLoaded = false;
         let _characterSwitchEpoch = 0;
         let _characterSwitchSavePromise = Promise.resolve();
-        let _initComplete = false; // 守卫标志：防止 onMounted 初始化阶段写入默认值覆盖服务端数据
+        let _initComplete = false;
 
         // --- Active Tool System State ---
         const normalizeActiveToolAggressiveness = (value) => (
@@ -1648,7 +1648,7 @@ const app = createApp({
                 const values = {
                     settings, presets: presets.value, regex: regexScripts.value,
                     global_regex: globalRegexScripts.value, worldinfo: worldInfo.value,
-                    global_worldinfo: globalWorldInfo.value, worldinfo_settings: worldInfoSettings,
+                    global_worldinfo: globalWorldInfo.value,
                     global_ui_templates: globalUiTemplates.value, active_tools: normalizeActiveTools()
                 };
                 if (saveCharacters) values.characters = characters.value;
@@ -1861,7 +1861,8 @@ const app = createApp({
 
             } catch (e) {
                 console.error('Failed to load saved data', e);
-                showToast('加载保存的数据失败，请刷新重试', 'error');
+                window.RPHubStorage.pauseWrites();
+                window.RPHubUtils.showLoadError('本地存档');
                 return false;
             }
             return true;
@@ -6762,12 +6763,6 @@ const app = createApp({
             return { activeBranchId, branches };
         };
 
-        const loadStoryBranchesForCharacter = async (char) => {
-            const branchState = await readStoryBranchesForCharacter(char);
-            storyBranches.value = branchState.branches;
-            activeStoryBranchId.value = branchState.activeBranchId;
-        };
-
         const updateCurrentStoryBranchSummary = () => {
             const branch = storyBranches.value.find(item => item.id === activeStoryBranchId.value);
             if (!branch) return;
@@ -7114,6 +7109,7 @@ const app = createApp({
         };
 
         const selectCharacter = async (index, isNewImport = false, { silent = false } = {}) => {
+            if (!_initComplete) return false;
             const char = characters.value[index];
             if (!char) {
                 showToast('角色不存在，无法读取聊天记录', 'error');
@@ -7786,51 +7782,10 @@ const app = createApp({
             // 初始化守卫解除：此后 saveData 才允许写入 user / memorySettings
             _initComplete = true;
 
-            // Restore Last Active Session
-            if (lastActiveCharacterId.value !== null && characters.value[lastActiveCharacterId.value]) {
-                // Restore character selection without clearing chat history (we load it from DB)
-                _isApplyingCharacterScopedData = true;
-                currentCharacterIndex.value = lastActiveCharacterId.value;
-                resetChatRenderWindow();
-                const char = characters.value[currentCharacterIndex.value];
-
-                // Load Chat History for this character
-                try {
-                    if (!char.uuid) {
-                        char.uuid = generateUUID();
-                        await saveCharactersNow();
-                    }
-                    await loadStoryBranchesForCharacter(char);
-                    chatHistory.value = await loadStoredChatHistory(
-                        char,
-                        currentCharacterIndex.value,
-                        getStoryBranchScopeId(char.uuid)
-                    );
-                } catch (error) {
-                    console.error('Error loading chat history on restore:', error);
-                    currentCharacterIndex.value = -1;
-                    _isApplyingCharacterScopedData = false;
-                    showToast('聊天记录恢复失败，原记录未被覆盖，请重新选择角色重试', 'error', 5000);
-                    return;
-                }
-                loadGlobalUiTemplateRuntimeForCharacter(char);
-
-                // Load Char Specifics
-                applyCharacterScopedResources(char);
-                finishApplyingCharacterScopedData();
-
-                if (char.recentGenerationTimes) recentGenerationTimes.value = JSON.parse(JSON.stringify(char.recentGenerationTimes));
-                else recentGenerationTimes.value = [];
-
-                await loadCharacterMemories(getStoryBranchScopeId(char.uuid), ' on restore');
-
-                // Enforce special rules (Nai画图正则 & 自动生图)
-                enforceSpecialRules();
-
-                await scrollChatToBottom();
-            } else if (characters.value.length > 0) {
-                // Fallback to first character if no last active
-                selectCharacter(0);
+            // 启动和手动切换走同一流程。读完聊天和记忆后才切换角色，较早的请求自动失效。
+            if (characters.value.length) {
+                const index = characters.value[lastActiveCharacterId.value] ? lastActiveCharacterId.value : 0;
+                if (await selectCharacter(index, false, { silent: true })) await scrollChatToBottom();
             }
 
             fetchModels();
@@ -8400,6 +8355,8 @@ const app = createApp({
             },
 
             showRegexEditor, showWorldInfoEditor, editingRegex, editingWorldInfo, worldInfoKeysText, updateEditingWorldInfoKeys,
+            saveWorldInfoSettings: () => setStoredValue('worldinfo_settings', worldInfoSettings)
+                .catch(() => showToast('世界书设置保存失败，请重试', 'error')),
             worldInfoSettings, showWorldInfoSettings, showMemorySettings, settingsHelpTopic, showActiveToolSettings, showUiTemplateSettings, estimatedGenerationTime, currentWaitTime,
             globalConfirmModal,
 

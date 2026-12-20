@@ -2145,14 +2145,17 @@ You are carrying out a fictional character card creation and editing task. Act a
                     try {
                         // Load from IndexedDB
                         const saved = await localforage.getItem('ai_chargen_characters');
-                        if (saved) {
+                        if (saved != null) {
                             const parsed = JSON.parse(saved);
+                            if (!Array.isArray(parsed) || parsed.some(c => !c || typeof c !== 'object' || Array.isArray(c))) {
+                                throw new Error('角色卡列表格式错误');
+                            }
                             // Ensure every character has an ID for virtualization keys
                             parsed.forEach(c => {
                                 if (!c.id) c.id = generateUUID();
                                 normalizeCharacterShape(c);
                             });
-                            characters.value = parsed;
+                            if (parsed.length) characters.value = parsed;
                         }
 
                         // Restore active index
@@ -2166,11 +2169,10 @@ You are carrying out a fictional character card creation and editing task. Act a
                                 currentCharacterIndex.value = characters.value.length - 1;
                             }
                         }
+                        isLoaded.value = true;
                     } catch (err) {
                         console.error('Data load error:', err);
-                        showToast('数据加载出错', 'error');
-                    } finally {
-                        isLoaded.value = true;
+                        window.RPHubUtils.showLoadError('角色卡');
                     }
                 };
 
@@ -2441,6 +2443,7 @@ You are carrying out a fictional character card creation and editing task. Act a
                 };
 
                 const deleteAllCharacters = async () => {
+                    if (!isLoaded.value) return;
                     characters.value = [];
                     createNewCharacter();
                     // Force update storage

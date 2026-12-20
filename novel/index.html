@@ -1989,6 +1989,7 @@
 
                 const NOVEL_LIBRARY_STORAGE_KEY = 'rp_hub_novel_library';
                 let novelStorageDbPromise = null;
+                const savedBookIds = new Set();
                 const openNovelStorage = () => {
                     if (novelStorageDbPromise) return novelStorageDbPromise;
                     novelStorageDbPromise = new Promise((resolve, reject) => {
@@ -2009,7 +2010,7 @@
                 const readLibrary = async () => {
                     const db = await openNovelStorage();
                     return new Promise((resolve, reject) => {
-                        const store = db.transaction('store').objectStore('store');
+                        const store = db.transaction('store', 'readwrite').objectStore('store');
                         const request = store.get(NOVEL_LIBRARY_STORAGE_KEY);
                         request.onerror = () => reject(request.error);
                         request.onsuccess = () => {
@@ -2019,8 +2020,15 @@
                             rows.onerror = () => reject(rows.error);
                             rows.onsuccess = () => {
                                 const byId = new Map(rows.result.map(book => [book.id, book]));
-                                const books = library.ids.map(id => byId.get(id));
+                                // 旧页面可能覆盖过目录，找回正文仍在库里的书。
+                                const ids = new Set([...library.ids, ...byId.keys()]);
+                                const books = Array.from(ids, id => byId.get(id));
                                 if (books.some(book => !book)) return reject(new Error('书架数据不完整'));
+                                if (ids.size !== library.ids.length) {
+                                    library.ids = [...ids];
+                                    store.put(library, NOVEL_LIBRARY_STORAGE_KEY);
+                                }
+                                for (const id of ids) savedBookIds.add(id);
                                 resolve({ ...library, books });
                             };
                         };
@@ -2033,16 +2041,30 @@
                     return new Promise((resolve, reject) => {
                         const transaction = db.transaction('store', 'readwrite');
                         const store = transaction.objectStore('store');
-                        transaction.oncomplete = () => resolve(true);
+                        transaction.oncomplete = () => {
+                            for (const book of changed) savedBookIds.add(book.id);
+                            resolve(true);
+                        };
                         transaction.onabort = () => reject(transaction.error);
-                        try {
-                            store.put(library, NOVEL_LIBRARY_STORAGE_KEY);
-                            for (const book of changed) store.put(book, [NOVEL_LIBRARY_STORAGE_KEY, book.id]);
-                            if (removed) store.delete([NOVEL_LIBRARY_STORAGE_KEY, removed]);
-                        } catch (error) {
-                            transaction.abort();
-                            reject(error);
-                        }
+                        // 在同一笔事务里合并最新目录，仅处理本次保存或明确删除的书。
+                        const current = store.get(NOVEL_LIBRARY_STORAGE_KEY);
+                        current.onsuccess = () => {
+                            const ids = new Set(current.result?.ids);
+                            for (const book of changed) {
+                                if (savedBookIds.has(book.id) && !ids.has(book.id)) {
+                                    reject(new Error('这本书已在其他页面删除，请刷新书架'));
+                                    transaction.abort();
+                                    return;
+                                }
+                                ids.add(book.id);
+                                store.put(book, [NOVEL_LIBRARY_STORAGE_KEY, book.id]);
+                            }
+                            if (removed) {
+                                ids.delete(removed);
+                                store.delete([NOVEL_LIBRARY_STORAGE_KEY, removed]);
+                            }
+                            store.put({ ...library, ids: [...ids] }, NOVEL_LIBRARY_STORAGE_KEY);
+                        };
                     });
                 };
 
@@ -2221,12 +2243,11 @@
                     globalSettings.value = global;
                     try {
                         return await writeLibrary({
-                            version: 2, currentBookId: selected, globalSettings: global,
-                            ids: books.value.map(item => item.id)
+                            version: 2, currentBookId: selected, globalSettings: global
                         }, [book], removed);
                     } catch (error) {
                         console.error('小说生成数据保存失败:', error);
-                        showToast('书籍保存失败，请重试', 'error');
+                        showToast(error?.message || '书籍保存失败，请重试', 'error');
                         return false;
                     }
                 };
@@ -2336,7 +2357,7 @@
                             if (library.version !== 2) {
                                 await writeLibrary({
                                     version: 2, currentBookId: library.currentBookId,
-                                    globalSettings: library.globalSettings, ids: library.books.map(book => book.id)
+                                    globalSettings: library.globalSettings
                                 }, library.books);
                             }
                             books.value = library.books;
@@ -2345,7 +2366,7 @@
                         }
                     } catch (error) {
                         console.error('小说生成数据读取失败:', error);
-                        showToast('书架读取失败，请刷新重试', 'error');
+                        window.RPHubUtils.showLoadError('书架');
                         return false;
                     }
 

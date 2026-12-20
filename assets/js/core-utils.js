@@ -283,7 +283,20 @@ const getToastIcon = (message, type = 'info') => {
     return toastIcons[icon] || toastIcons[type] || toastIcons.info;
 };
 
+// 读档失败时阻止继续编辑空白页面，避免用户误以为改动已保存。
+const showLoadError = name => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'm-auto max-w-xs rounded-2xl p-6 shadow-xl text-center';
+    dialog.innerHTML = '<h2 class="font-bold text-lg"></h2><p class="my-4 text-sm">已暂停编辑和保存，原有数据不会被空白内容覆盖。</p><button class="rounded-xl bg-indigo-600 text-white px-5 py-2">重新读取</button>';
+    dialog.querySelector('h2').textContent = name + '读取失败';
+    dialog.querySelector('button').onclick = () => location.reload();
+    dialog.oncancel = event => event.preventDefault();
+    document.body.append(dialog);
+    dialog.showModal();
+};
+
 window.RPHubUtils = {
+    showLoadError,
     compressImage,
     createTextCache,
     defaultAvatar,
