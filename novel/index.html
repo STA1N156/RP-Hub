@@ -2412,7 +2412,10 @@
                     try {
                         const result = await requestNovelCompletion({
                             model: commentModel,
-                            messages: [{ role: 'user', content: fullContent + "\n\n" + prompt }],
+                            messages: [
+                                { role: 'system', content: '你是 RP-Hub 的小说评论助手，请为指定章节生成读者评论。' },
+                                { role: 'user', content: fullContent + "\n\n" + prompt }
+                            ],
                             stream: false
                         });
                         let content = result.content;
