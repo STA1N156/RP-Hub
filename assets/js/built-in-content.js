@@ -762,7 +762,7 @@ window.RPHubLatestUpdate = Object.freeze({
     id: 10228,
     title: '网站公告',
     content: `
-### RP-Hub 2.0.8
+### RP-Hub 2.0.7
 
 #### 性能优化
 
