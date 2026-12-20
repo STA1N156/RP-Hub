@@ -6665,6 +6665,7 @@ const app = createApp({
         };
 
         watch(() => settings.imageGenKey, () => {
+            if (!_initComplete) return; // 恢复密钥时，全局资料还没有读完。
             saveData();
             fetchQuota();
         });
