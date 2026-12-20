@@ -327,10 +327,10 @@ export const handleBackupRequest = async (request, response, url, send, cors) =>
             }
             const checked = new Set(hashes).size;
             count({ checked, hits: checked - missing.length });
-            return send(200, { missing });
+            return send(200, { missing, uploadMethod: 'POST' });
         }
 
-        if (request.method === 'PUT' && blobMatch) {
+        if (blobMatch && (request.method === 'POST' || request.method === 'PUT')) {
             await receiveBlob(request, blobMatch[1], ip);
             return send(200, { ok: true });
         }

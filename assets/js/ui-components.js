@@ -236,12 +236,14 @@
                                     ]"
                                     @click="selectOption(option)"
                                 >
-                                    <span class="min-w-0">
-                                        <span class="block truncate">{{ option.label }}</span>
-                                        <span v-if="option.description" class="mt-0.5 block truncate text-[11px] font-normal text-gray-400">
-                                            {{ option.description }}
+                                    <slot name="option" :option="options[index]">
+                                        <span class="min-w-0">
+                                            <span class="block truncate">{{ option.label }}</span>
+                                            <span v-if="option.description" class="mt-0.5 block truncate text-[11px] font-normal text-gray-400">
+                                                {{ option.description }}
+                                            </span>
                                         </span>
-                                    </span>
+                                    </slot>
                                     <svg
                                         v-if="isSelected(option)"
                                         class="h-4 w-4 shrink-0 text-primary-600"
@@ -316,17 +318,26 @@
                 emit('update:current-view', view);
                 emit('close');
             };
-            watch(() => props.open, async open => {
+            const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+            const placePanel = () => {
+                const anchor = returnFocus !== document.body && returnFocus?.getBoundingClientRect();
+                position.value = {
+                    left: Math.max(12, Math.min(anchor?.left || 12, window.innerWidth - panel.value.offsetWidth - 12)) + 'px',
+                    top: Math.max(12, Math.min((anchor?.bottom || 48) + 10, window.innerHeight - panel.value.offsetHeight - 12)) + 'px'
+                };
+            };
+            watch(() => props.open, async (open, _, onCleanup) => {
                 if (!open) return;
                 returnFocus = document.activeElement;
                 centered.value = onlineItems.some(item => item.view === props.currentView);
                 await nextTick();
                 if (!props.open || !panel.value) return;
-                const anchor = returnFocus?.getBoundingClientRect();
-                position.value = centered.value ? {} : {
-                    left: Math.max(12, Math.min(anchor?.left || 12, window.innerWidth - panel.value.offsetWidth - 12)) + 'px',
-                    top: Math.max(12, Math.min((anchor?.bottom || 48) + 10, window.innerHeight - panel.value.offsetHeight - 12)) + 'px'
-                };
+                if (centered.value) position.value = {};
+                else {
+                    placePanel();
+                    window.addEventListener('resize', placePanel);
+                    onCleanup(() => window.removeEventListener('resize', placePanel));
+                }
                 (panel.value.querySelector('[aria-current="page"]') || panel.value).focus({ preventScroll: true });
             });
             const restoreFocus = () => {
@@ -349,10 +360,10 @@
                     first?.focus();
                 }
             };
-            return { panel, position, centered, sections, footerOrder, selectView, restoreFocus, trapFocus, isDark, toggleTheme };
+            return { panel, position, centered, reducedMotion, sections, footerOrder, selectView, restoreFocus, trapFocus, isDark, toggleTheme };
         },
         template: `
-            <transition name="app-navigation" :duration="{ enter: 560, leave: 250 }" @after-leave="restoreFocus">
+            <transition name="app-navigation" :duration="reducedMotion.matches ? 0 : { enter: 560, leave: 250 }" @after-leave="restoreFocus">
                 <div v-if="open" class="app-navigation-layer" @click.self="$emit('close')"
                     :class="{ 'app-navigation-layer--centered': centered }"
                     @keydown.esc.stop.prevent="$emit('close')" @keydown="trapFocus">
@@ -2017,7 +2028,13 @@
                 if (!next.delete(index)) next.add(index);
                 openIndexes.value = next;
             };
-            const preview = message => String(message.content || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            const preview = message => {
+                const text = String(message.content || '').trim();
+                for (let end = 240; ; end *= 2) {
+                    const part = text.slice(0, end).replace(/\s+/g, ' ');
+                    if (part.length >= 120 || end >= text.length) return part.slice(0, 120);
+                }
+            };
             // 不在对话楼层里的用户 / AI 消息是预注入，用灰字标出来代替楼层号。
             const isPreInjection = message => !message.floor && ['user', 'assistant'].includes(getRoleKey(message));
             const triggerText = item => (!item.triggers || item.triggers === '常驻' || item.name?.includes('记忆'))
@@ -2067,7 +2084,7 @@
                         <section class="ctx-section">
                             <h4 class="ctx-section__title">消息<span class="ctx-count">{{ messages.length }}</span></h4>
                             <ol v-if="messages.length" class="ctx-messages">
-                                <li v-for="(message, index) in messages" :key="index" class="ctx-message" :class="'ctx-tone--' + getCompositionKey(message)">
+                                <li v-for="(message, index) in messages" :key="index" v-memo="[message, openIndexes.has(index)]" class="ctx-message" :class="'ctx-tone--' + getCompositionKey(message)">
                                     <button type="button" class="ctx-message__head" :aria-expanded="openIndexes.has(index)" @click="toggle(index)">
                                         <span class="ctx-role">{{ roleLabels[getRoleKey(message)] }}</span>
                                         <span v-if="message.floor" class="ctx-floor">F{{ message.floor }}</span>
@@ -2099,7 +2116,6 @@
     const TokenUsageView = {
         components: { PaginationControls, SettingsHelp, SettingsPageHeader },
         props: {
-            show: Boolean,
             historyLength: { type: Number, default: 0 },
             filter: { type: String, default: 'all' },
             timeFilter: { type: String, default: 'all' },
@@ -2163,7 +2179,7 @@
             };
         },
         template: `
-            <div v-if="show" class="management-view">
+            <div class="management-view">
                 <settings-page-header title="用量统计" @menu="$emit('menu')">
                     <template #icon>
                         <svg class="w-6 h-6 md:w-7 md:h-7 mr-2 text-primary-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">

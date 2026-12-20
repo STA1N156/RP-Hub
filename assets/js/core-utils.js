@@ -15,10 +15,39 @@ const generateUUID = () => {
     });
 };
 
-const parseCotCache = new Map();
+// 追加文字时淘汰上一帧，完整消息同时按条数和字符总量限制缓存。
+const createTextCache = () => {
+    const values = new Map();
+    let lastKey = '', size = 0;
+    const cost = (key, value) => key.length + (typeof value === 'string' ? value.length : 0);
+    const drop = key => {
+        size -= cost(key, values.get(key));
+        values.delete(key);
+    };
+    return {
+        get: key => values.get(key),
+        clear() {
+            values.clear();
+            lastKey = '';
+            size = 0;
+        },
+        remember(key, value) {
+            if (lastKey && key.startsWith(lastKey)) drop(lastKey);
+            values.set(key, value);
+            lastKey = key;
+            size += cost(key, value);
+            while (values.size > 2000 || (size > 4000000 && values.size > 1)) drop(values.keys().next().value);
+            return value;
+        }
+    };
+};
+
+const parseCotCache = createTextCache();
 const parseCot = (text) => {
     if (!text) return { cot: '', rawCot: '', ranges: [], closingTags: '', main: '', isFinished: false };
-    if (parseCotCache.has(text)) return parseCotCache.get(text);
+    if (!text.includes('<')) return { cot: '', rawCot: '', ranges: [], closingTags: '', main: text.trim(), isFinished: false };
+    const cached = parseCotCache.get(text);
+    if (cached) return cached;
 
     // 重复开标签仍属于分析；只有真正的闭合标签才能放行正文。
     const tokens = /<(html|script|style|ui_template_updates)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|<!--[\s\S]*?(?:-->|$)|```[\s\S]*?(?:```|$)|`[^`\r\n]*`|<\s*(\/?)\s*(thinking|think|cot)\s*>|<\/?[a-zA-Z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
@@ -59,13 +88,19 @@ const parseCot = (text) => {
         .map((part, index) => index % 2 ? part : part.replace(/</g, '&lt;')).join('');
     const closingTags = [...openTags].reverse().map(tag => `</${tag}>`).join('');
     const result = { cot, rawCot, ranges, closingTags, main: mainContent.trim(), isFinished: hasCot && !openTags.length };
-    parseCotCache.set(text, result);
-    // Limit cache size to prevent memory leaks in extremely long sessions
-    if (parseCotCache.size > 2000) {
-        const firstKey = parseCotCache.keys().next().value;
-        parseCotCache.delete(firstKey);
-    }
-    return result;
+    return parseCotCache.remember(text, result);
+};
+
+// 统计字数和组装上下文共用每层的解析结果，正文变化时只更新这一层。
+const messageParts = new WeakMap();
+const parseMessage = message => {
+    const text = message.content || '';
+    const key = Vue.toRaw(message);
+    const cached = messageParts.get(key);
+    if (cached?.text === text) return cached.parts;
+    const parts = parseCot(text);
+    messageParts.set(key, { text, parts });
+    return parts;
 };
 
 // 后一个 image### 不能作为前一个标签的结尾。
@@ -250,6 +285,7 @@ const getToastIcon = (message, type = 'info') => {
 
 window.RPHubUtils = {
     compressImage,
+    createTextCache,
     defaultAvatar,
     extractApiErrorMessage,
     formatApiErrorMessage,
@@ -258,7 +294,7 @@ window.RPHubUtils = {
     getImageTagRegex,
     getToastIcon,
     normalizeApiUsage,
-    parseCot,
+    parseCot, parseMessage,
     stringifyErrorDetail
 };
 })();
@@ -326,6 +362,7 @@ window.RPHubUtils = {
     const exactProtectedContentPattern = new RegExp('^' + protectedContentPattern.source + '$', 'i');
     const splitProtectedText = (text) => {
         const source = String(text || '');
+        if (!/[<`]/.test(source)) return source ? [{ text: source, protected: false }] : [];
         const parts = [];
         const appendPlain = value => value.split(protectedContentPattern).forEach(part => {
             if (part) parts.push({ text: part, protected: exactProtectedContentPattern.test(part) });
@@ -967,7 +1004,7 @@ window.RPHubUtils = {
                 id: 'sta1n',
                 name: 'STA1N API',
                 apiUrl: 'https://sta1n.ai/v1',
-                icon: 'https://img.cdn1.vip/i/6a11f4d96fa99_1779561689.webp'
+                icon: new URL('../images/sta1n.png', document.currentScript.src).href
             }),
             Object.freeze({
                 id: 'deepseek',
@@ -997,10 +1034,7 @@ window.RPHubUtils = {
                 { value: 'assistant', label: 'AI消息' }
             ]),
             presetRoleDisplayLabels: Object.freeze({ system: '系统', user: 'User', assistant: 'AI' }),
-            fontSizes: Object.freeze([12, 13, 14, 15, 16, 17, 18, 19, 20].map(size => ({
-                value: size,
-                label: `${size}px`
-            }))),
+            fontSizeRange: Object.freeze({ min: 12, max: 20 }),
             imageStyles: Object.freeze([
                 { value: 'vertical', label: '韩漫小清新风' },
                 { value: 'comicDoujin', label: '动漫同人风' },
@@ -1015,9 +1049,9 @@ window.RPHubUtils = {
                 { value: 'nai-diffusion-5-full', label: 'V5 完整版（-6）' }
             ]),
             imageSizes: Object.freeze([
-                { value: '竖图', label: '竖图' },
-                { value: '横图', label: '横图' },
-                { value: '方图', label: '方图' }
+                { value: '竖图', label: '竖图', ratio: [13, 19] },
+                { value: '横图', label: '横图', ratio: [19, 13] },
+                { value: '方图', label: '方图', ratio: [1, 1] }
             ]),
             imageCounts: Object.freeze([2, 3, 4, 5, 6, 7, 8].map(count => ({
                 value: count,

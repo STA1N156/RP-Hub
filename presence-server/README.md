@@ -44,7 +44,7 @@ npm start
 - `GET /v1/version?current=10189`：读取最新公告 ID，并判断当前版本是否需要刷新。
 - `POST /v1/presence`：仅供旧版页面接收更新提醒，不统计人数或保存浏览器编号。
 - `POST /v1/backup/check`：传入一批 SHA-256，返回服务器还没有的那些。
-- `PUT /v1/backup/blobs/:sha256`：上传一份内容（gzip 压缩或原文，用 `X-Blob-Encoding` 标明），服务校验 SHA-256 后保存。
+- `POST /v1/backup/blobs/:sha256` 上传一份内容，兼容旧版 `PUT`。用 `X-Blob-Encoding` 标明 gzip 压缩或原文，服务校验 SHA-256 后保存。新版网页根据查重响应中的 `uploadMethod` 选择上传方式，旧服务继续用 `PUT`。
 - `POST /v1/backup`：提交备份清单，返回密钥和到期时间。
 - `GET /v1/backup/:key`：读取备份清单；`GET /v1/backup/:key/blobs/:sha256`：下载清单里的一份内容。
 - `GET /admin`：后台页面；`GET /v1/admin/stats`：后台数据，需要 `Authorization: Bearer <ADMIN_PASSWORD>`。统计按北京时间分日，保存在备份目录的 `stats.json`，保留 90 天。

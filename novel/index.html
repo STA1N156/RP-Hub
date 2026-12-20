@@ -40,6 +40,8 @@
             overscroll-behavior: none; /* 防止iOS橡皮筋效果 */
             -webkit-font-smoothing: antialiased;
         }
+        [v-cloak] { display: none !important; }
+        body.h-screen { height: 100dvh; }
         .font-art { font-family: var(--font-art); }
 
         /* 滚动条 */
@@ -79,6 +81,7 @@
         .tab-enter-active, .tab-leave-active { transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-3) var(--ease-out); }
         .tab-enter-from { opacity: 0; transform: translateY(8px); }
         .tab-leave-to { opacity: 0; }
+        .tab-leave-active { pointer-events: none; }
 
         .tab-slider {
             position: absolute;
@@ -87,29 +90,39 @@
             height: 2px;
             border-radius: 2px;
             background-color: rgb(var(--stone-800));
-            transition: left var(--dur-3) var(--ease-out), width var(--dur-3) var(--ease-out);
+            left: 0;
+            transition: transform var(--dur-3) var(--ease-out);
         }
 
-        /* 章节折叠：展开稍慢、收起更快 */
-        .chapter-accordion {
-            overflow: hidden;
-            max-height: 0;
-            transition: max-height var(--dur-2) var(--ease-in-out);
+        .chapter-card { transition: box-shadow 0.3s ease; }
+        .chapter-list-enter-active {
+            transition: opacity 0.5s var(--ease-out), transform 0.5s var(--ease-out);
         }
-        .chapter-accordion.expanded { transition: max-height var(--dur-3) var(--ease-out); }
-        .chapter-accordion-content { opacity: 0; transition: opacity var(--dur-3) var(--ease-out); }
-        .chapter-accordion.expanded .chapter-accordion-content { opacity: 1; }
+        .chapter-list-enter-active + .chapter-list-enter-active { transition-delay: var(--chapter-delay); }
+        .chapter-list-enter-from { opacity: 0; transform: translateY(30px); }
+        .chapter-list-leave-active {
+            pointer-events: none;
+            transition: opacity 0.3s var(--ease-in), transform 0.3s var(--ease-in);
+        }
+        .chapter-list-leave-to { opacity: 0; transform: translateY(-20px); }
 
-        /* 目录摘要折叠 (Grid 技巧) */
-        .summary-accordion {
+        /* 章节和摘要随正文自然增高，换行、编辑和加载评论时无需重新量高度。 */
+        .chapter-accordion, .summary-accordion {
             display: grid;
             grid-template-rows: 0fr;
             transition: grid-template-rows var(--dur-3) var(--ease-out);
         }
-        .summary-accordion.expanded { grid-template-rows: 1fr; }
-        .summary-accordion > div { overflow: hidden; }
+        .chapter-accordion:not(.expanded) { transition-duration: var(--dur-2); }
+        .chapter-accordion.expanded, .summary-accordion.expanded { grid-template-rows: 1fr; }
+        .chapter-accordion-content, .summary-accordion > div { min-width: 0; overflow: hidden; }
+        .chapter-accordion-content { opacity: 0; transition: opacity var(--dur-3) var(--ease-out); }
+        .chapter-accordion.expanded .chapter-accordion-content { opacity: 1; }
 
         /* 正文排版 */
+        .prose { overflow-wrap: anywhere; }
+        .prose pre { overflow-x: auto; }
+        .prose mark { background: #fef08a; color: #111; }
+        .prose mark.is-current { background: #facc15; font-weight: 700; }
         .prose p { margin-bottom: 1.2em; text-indent: 2em; line-height: 1.8; text-align: justify; }
         .prose h1, .prose h2 { text-align: center; margin: 1.5em 0 1em; font-weight: bold; }
 
@@ -231,7 +244,7 @@
     </style>
 </head>
 <body class="h-screen flex flex-col md:flex-row overflow-hidden selection:bg-stone-300 selection:text-stone-900">
-    <div id="app" class="w-full h-full flex relative">
+    <div id="app" class="w-full h-full flex relative" v-cloak>
         
         <!-- Toast 提示 -->
         <div class="fixed top-5 left-1/2 -translate-x-1/2 z-[100] pointer-events-none">
@@ -260,11 +273,13 @@
         </div>
 
         <!-- 移动端遮罩层 -->
-        <div v-if="mobileSidebarOpen" @click="mobileSidebarOpen = false" class="fixed inset-0 bg-black/30 backdrop-blur-sm z-40 md:hidden transition-opacity"></div>
+        <transition name="fade">
+            <div v-if="mobileSidebarOpen" @click="mobileSidebarOpen = false" class="fixed inset-0 bg-black/30 backdrop-blur-sm z-40 md:hidden"></div>
+        </transition>
 
         <!-- 侧边栏 (响应式) -->
         <aside class="novel-sidebar fixed md:static inset-y-0 left-0 w-5/6 md:w-96 bg-[#e8e8e3] border-r border-[#d4d4ce] flex flex-col shadow-2xl z-50 transform transition-transform duration-300 md:transform-none rounded-r-3xl md:rounded-none overflow-hidden"
-               :class="{ 'is-open': mobileSidebarOpen }">
+               :class="{ 'is-open': mobileSidebarOpen }" :inert="isMobile && !mobileSidebarOpen" @keydown.esc="mobileSidebarOpen = false">
             
             <!-- 侧边栏头部 (仅桌面端显示) -->
             <div class="hidden md:flex p-5 border-b border-[#d4d4ce] justify-between items-center bg-[#e0e0db] shrink-0">
@@ -291,14 +306,13 @@
             <!-- Tab 导航 -->
             <div class="flex border-b border-[#d4d4ce] bg-[#e4e4df] shrink-0 relative">
                 <button v-for="tab in tabs" :key="tab.id"
-                        :ref="el => { if(el) tabRefs[tab.id] = el }"
                         @click="currentTab = tab.id"
                         class="flex-1 py-3 text-sm font-bold uppercase tracking-wider transition-colors relative z-10"
                         :class="currentTab === tab.id ? 'text-stone-800' : 'text-stone-500 hover:text-stone-700'">
                     {{ tab.name }}
                 </button>
                 <!-- 丝滑滑块 -->
-                <div class="tab-slider" :style="tabSliderStyle"></div>
+                <div class="tab-slider" :style="tabSliderStyle(tabs, currentTab)"></div>
             </div>
 
             <!-- 侧边栏内容区 -->
@@ -365,7 +379,7 @@
                         </div>
 
                         <div class="px-6 py-4 pt-2 shrink-0">
-                            <button @click="() => { const id = createNewBook(); loadBook(id); }" class="w-full py-3 bg-stone-800 text-white rounded-lg hover:bg-stone-700 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg">
+                            <button @click="addBook" class="w-full py-3 bg-stone-800 text-white rounded-lg hover:bg-stone-700 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg">
                                 <svg class="icon w-4 h-4" viewBox="0 0 24 24"><path d="M13 7h-2v4H7v2h4v4h2v-4h4v-2h-4V7zm-1-5C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/></svg>
                                 新建书籍
                             </button>
@@ -471,7 +485,7 @@
                     <div v-if="currentTab === 'chapters'" class="absolute inset-0 overflow-y-auto p-2">
                         <div class="space-y-1">
                             <transition-group name="list">
-                                <div v-for="(chapter, index) in chapters" :key="index"
+                                <div v-for="(chapter, index) in chapters" :key="chapter.id || index"
                                      class="rounded-lg md:hover:bg-white md:hover:shadow-sm transition-all border border-transparent md:hover:border-stone-200"
                                      :class="{'bg-white shadow-sm border-stone-200': currentChapterIndex === index}">
                                     
@@ -493,7 +507,7 @@
                                     </div>
 
                                     <!-- 摘要区域 (折叠) -->
-                                    <div class="summary-accordion" :class="{ 'expanded': chapter.showSummary }">
+                                    <div class="summary-accordion" :class="{ 'expanded': chapter.showSummary }" :inert="!chapter.showSummary">
                                        <div>
                                            <div class="px-4 pb-3 pt-1">
                                                <textarea v-model="chapter.summary" @change="saveData" placeholder="本章剧情摘要..." rows="6"
@@ -563,7 +577,7 @@
                                          class="p-2 rounded border text-xs cursor-pointer transition-all"
                                          :class="currentMatchIndex === index ? 'bg-stone-800 text-white border-stone-800' : 'bg-white border-stone-200 text-stone-600 hover:border-stone-400'">
                                         <div class="font-bold mb-1">第 {{ result.chapterIndex + 1 }} 章</div>
-                                        <div class="truncate opacity-80" v-html="result.context"></div>
+                                        <div class="truncate opacity-80">{{ result.before }}<b>{{ result.text }}</b>{{ result.after }}</div>
                                     </div>
                                 </div>
                             </div>
@@ -586,7 +600,7 @@
         </aside>
 
         <!-- 主内容区 -->
-        <main class="flex-1 h-full overflow-y-auto relative scroll-smooth bg-[#f5f5f0] pt-12 md:pt-0" ref="mainScroll">
+        <main class="flex-1 min-w-0 h-full overflow-y-auto relative scroll-smooth bg-[#f5f5f0] pt-12 md:pt-0" ref="mainScroll">
             <div class="max-w-4xl mx-auto px-4 md:px-12 py-5 md:py-8 min-h-full flex flex-col">
                 
                 <!-- 标题展示 -->
@@ -606,9 +620,10 @@
 
                 <!-- 章节列表 -->
                 <div class="space-y-6 flex-1 pb-24">
-                    <transition-group name="staggered-list" tag="div" :css="false" @before-enter="onListBeforeEnter" @enter="onListEnter" @leave="onListLeave">
-                        <div v-for="(chapter, index) in chapters" :key="chapter.id || index" :data-index="index" :id="'chapter-' + index"
-                             class="bg-white shadow-sm border border-stone-200 rounded-xl overflow-hidden transition-all duration-300 hover:shadow-md mb-6">
+                    <transition-group name="chapter-list" tag="div">
+                        <div v-for="(chapter, index) in chapters" :key="chapter.id || index" :id="'chapter-' + index"
+                             :style="{ '--chapter-delay': Math.min(index * 50, 1000) + 'ms' }"
+                             class="chapter-card bg-white shadow-sm border border-stone-200 rounded-xl overflow-hidden hover:shadow-md mb-6">
                             <!-- 章节头 -->
                             <div class="bg-stone-50/50 px-4 md:px-8 py-4 md:py-5 border-b border-stone-100 flex justify-between items-center cursor-pointer hover:bg-stone-100 transition-colors select-none" @click="toggleChapter(index)">
                                 <div class="flex items-center gap-2 md:gap-4 overflow-hidden">
@@ -623,8 +638,8 @@
                             </div>
                             
                             <!-- 章节内容 (Grid 手风琴效果) -->
-                            <div class="chapter-accordion" :class="{ 'expanded': chapter.isExpanded }" :style="{ 'max-height': chapter.isExpanded ? chapter.contentHeight + 'px' : '0px' }">
-                                <div class="chapter-accordion-content" :id="'chapter-content-' + index">
+                            <div class="chapter-accordion" :class="{ 'expanded': chapter.isExpanded }" :inert="!chapter.isExpanded">
+                                <div class="chapter-accordion-content">
                                     <!-- 阅读模式 -->
                                     <div v-if="!chapter.isEditing" class="px-4 md:px-12 py-6 md:py-12 prose prose-stone max-w-none font-serif text-base md:text-lg text-stone-800 bg-white leading-loose">
                                         <div v-html="renderChapterContent(chapter, index)"></div>
@@ -883,12 +898,11 @@
                     <!-- 移动端 Tab 栏 (仅小屏显示) -->
                     <div class="review-tabs md:hidden">
                         <button v-for="tab in reviewTabs" :key="tab.id"
-                                :ref="el => { if(el) reviewTabRefs[tab.id] = el }"
                                 @click="currentReviewTab = tab.id"
                                 class="review-tab" :class="{ 'is-active': currentReviewTab === tab.id }">
                             <svg class="icon w-4 h-4" viewBox="0 0 24 24" v-html="tab.icon"></svg>{{ tab.name }}
                         </button>
-                        <div class="tab-slider" :style="reviewTabSliderStyle"></div>
+                        <div class="tab-slider" :style="tabSliderStyle(reviewTabs, currentReviewTab)"></div>
                     </div>
 
                     <!-- 三张评审卡：桌面并排，手机按 Tab 只显示一张 -->
@@ -1172,14 +1186,12 @@
                 const mainScroll = ref(null);
                 const bookshelfList = ref(null);
                 const importFileInput = ref(null);
-                const currentChapterIndex = ref(-1);
                 const wordCountTarget = ref(2500);
 
-                // Tab 动画状态
-                const tabRefs = ref({});
-                const tabSliderStyle = ref({ left: '0px', width: '0px' });
-                const reviewTabRefs = ref({});
-                const reviewTabSliderStyle = ref({ left: '0px', width: '0px' });
+                const tabSliderStyle = (items, active) => ({
+                    width: 100 / items.length + '%',
+                    transform: 'translateX(' + items.findIndex(item => item.id === active) * 100 + '%)'
+                });
 
                 // 搜索状态
                 const searchQuery = ref('');
@@ -1206,6 +1218,11 @@
                 // 移动端状态
                 const mobileSidebarOpen = ref(false);
                 const isMobile = ref(window.innerWidth < 768);
+                if (window.frameElement) {
+                    watch(() => mobileSidebarOpen.value || showSettings.value || showReviewModal.value
+                        || showConfirmModal.value || showImportExportModal.value,
+                        open => window.frameElement.toggleAttribute('data-overlay-open', open));
+                }
                 
                 const currentTab = ref('bookshelf'); // 'bookshelf', 'settings', 'characters', 'chapters', 'search'
                 const tabs = [
@@ -1220,6 +1237,7 @@
                 const novel = ref({ title: '', worldView: '', negativePrompt: '', isAdultMode: false });
                 const structuredCharacters = ref([]);
                 const chapters = ref([]);
+                const currentChapterIndex = computed(() => chapters.value.findIndex(chapter => chapter.isExpanded));
                 const settings = ref({
                     providerId: '',
                     apiUrl: '',
@@ -1248,42 +1266,6 @@
                     return structuredCharacters.value.map(c => `- 姓名：${c.name}\n  描述：${c.desc}`).join('\n');
                 });
 
-                // 监听 Tab 变化更新滑块
-                watch(currentTab, () => {
-                    nextTick(() => updateTabSlider());
-                });
-
-                watch(currentReviewTab, () => {
-                    nextTick(() => updateReviewTabSlider());
-                });
-
-                watch(showReviewModal, (val) => {
-                    if (val) {
-                        nextTick(() => updateReviewTabSlider());
-                    }
-                });
-
-                // 方法
-                const updateTabSlider = () => {
-                    const activeTabEl = tabRefs.value[currentTab.value];
-                    if (activeTabEl) {
-                        tabSliderStyle.value = {
-                            left: activeTabEl.offsetLeft + 'px',
-                            width: activeTabEl.offsetWidth + 'px'
-                        };
-                    }
-                };
-
-                const updateReviewTabSlider = () => {
-                    const activeTabEl = reviewTabRefs.value[currentReviewTab.value];
-                    if (activeTabEl) {
-                        reviewTabSliderStyle.value = {
-                            left: activeTabEl.offsetLeft + 'px',
-                            width: activeTabEl.offsetWidth + 'px'
-                        };
-                    }
-                };
-
                 const requestNovelCompletion = async (options, onContent) => {
                     const result = await window.RPHubApiClient.requestChatCompletion({
                         url: buildApiEndpoint(settings.value.apiUrl, 'chat/completions'),
@@ -1292,31 +1274,6 @@
                     });
                     if (!result.isStream) onContent?.(result.content);
                     return result;
-                };
-
-                // 列表交错动画钩子
-                const onListBeforeEnter = (el) => {
-                    el.style.opacity = 0;
-                    el.style.transform = 'translateY(30px)';
-                };
-
-                const onListEnter = (el, done) => {
-                    const index = parseInt(el.dataset.index);
-                    // 限制最大延迟，避免长列表等待过久
-                    const delay = Math.min(index * 50, 1000);
-                    setTimeout(() => {
-                        el.style.transition = 'all 0.5s cubic-bezier(0.25, 0.8, 0.25, 1)';
-                        el.style.opacity = 1;
-                        el.style.transform = 'translateY(0)';
-                        el.addEventListener('transitionend', done);
-                    }, delay);
-                };
-
-                const onListLeave = (el, done) => {
-                    el.style.transition = 'all 0.3s ease-in';
-                    el.style.opacity = 0;
-                    el.style.transform = 'translateY(-20px)';
-                    el.addEventListener('transitionend', done);
                 };
 
                 const openConfirmModal = (config, onConfirm) => {
@@ -1512,34 +1469,31 @@
                 const renderMarkdown = (text) => marked.parse(text || '');
 
                 const renderChapterContent = (chapter, chapterIndex) => {
-                    let html = marked.parse(chapter.content || '');
-                    
-                    // 如果有搜索结果且当前章节包含匹配项
-                    if (searchQuery.value && searchResults.value.length > 0) {
-                        // 简单的正则替换高亮，注意这里只替换文本，不处理复杂的 HTML 标签嵌套情况
-                        // 这是一个简化的实现
-                        try {
-                            const regex = new RegExp(`(${searchQuery.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
-                            
-                            // 标记当前选中的匹配项
-                            let matchCountInPrevChapters = 0;
-                            for(let i=0; i<chapterIndex; i++) {
-                                matchCountInPrevChapters += (chapters.value[i].content.match(regex) || []).length;
-                            }
+                    const html = marked.parse(chapter.content || '');
+                    if (!chapter.isExpanded || !searchResults.value.length) return html;
+                    let index = searchResults.value.findIndex(hit => hit.chapterIndex === chapterIndex);
+                    if (index < 0) return html;
 
-                            let localMatchIndex = 0;
-                            html = html.replace(regex, (match) => {
-                                const globalIndex = matchCountInPrevChapters + localMatchIndex;
-                                const isCurrent = globalIndex === currentMatchIndex.value;
-                                localMatchIndex++;
-                                const style = isCurrent ? 'background-color: #facc15; color: black; font-weight: bold;' : 'background-color: #fef08a; color: black;';
-                                return `<span id="match-${globalIndex}" style="${style}">${match}</span>`;
-                            });
-                        } catch (e) {
-                            console.error('Highlight error:', e);
+                    // 仅在可见文字中标记匹配项，避免改写 Markdown 生成的标签和链接。
+                    const template = document.createElement('template');
+                    template.innerHTML = html;
+                    const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
+                    let node;
+                    while ((node = walker.nextNode())) {
+                        let cursor = 0;
+                        for (const match of node.data.matchAll(searchPattern.value)) {
+                            if (!match[0]) continue;
+                            const mark = document.createElement('mark');
+                            mark.id = 'match-' + index;
+                            if (index === currentMatchIndex.value) mark.className = 'is-current';
+                            mark.textContent = match[0];
+                            node.before(node.data.slice(cursor, match.index), mark);
+                            cursor = match.index + match[0].length;
+                            index++;
                         }
+                        if (cursor) node.data = node.data.slice(cursor);
                     }
-                    return html;
+                    return template.innerHTML;
                 };
 
                 // 编辑功能
@@ -1601,60 +1555,47 @@
                     }
                 };
 
-                // 搜索功能
+                // 换书、删章或修改查询后，旧定位不再对应当前正文。
+                watch([searchQuery, chapters, () => chapters.value.length], () => {
+                    searchResults.value = [];
+                    currentMatchIndex.value = -1;
+                    hasSearched.value = false;
+                }, { flush: 'sync' });
+
+                const searchPattern = computed(() => {
+                    try {
+                        const pattern = new RegExp(searchQuery.value, 'gi');
+                        if (!pattern.test('')) return pattern;
+                    } catch { /* 不完整的表达式按原文查找 */ }
+                    return new RegExp(`(${searchQuery.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+                });
+
                 const performSearch = () => {
                     if (!searchQuery.value) return;
-                    searchResults.value = [];
                     hasSearched.value = true;
                     
-                    const regex = new RegExp(searchQuery.value, 'gi');
-                    
-                    chapters.value.forEach((chapter, cIndex) => {
-                        let match;
-                        while ((match = regex.exec(chapter.content)) !== null) {
-                            // 获取上下文
-                            const start = Math.max(0, match.index - 10);
-                            const end = Math.min(chapter.content.length, match.index + searchQuery.value.length + 10);
-                            let context = chapter.content.substring(start, end);
-                            
-                            // 高亮上下文中的关键词
-                            context = context.replace(new RegExp(searchQuery.value, 'gi'), '<b>$&</b>');
-                            if (start > 0) context = '...' + context;
-                            if (end < chapter.content.length) context = context + '...';
-
-                            searchResults.value.push({
-                                chapterIndex: cIndex,
-                                context
+                    const results = [];
+                    chapters.value.forEach((chapter, chapterIndex) => {
+                        for (const match of chapter.content.matchAll(searchPattern.value)) {
+                            if (!match[0]) continue;
+                            const start = match.index;
+                            const end = start + match[0].length;
+                            results.push({
+                                chapterIndex, start, end, text: match[0],
+                                before: (start > 10 ? '...' : '') + chapter.content.slice(Math.max(0, start - 10), start),
+                                after: chapter.content.slice(end, end + 10) + (end + 10 < chapter.content.length ? '...' : '')
                             });
                         }
                     });
+                    searchResults.value = results;
 
-                    if (searchResults.value.length > 0) {
-                        currentMatchIndex.value = 0;
-                        jumpToMatch(0);
-                    } else {
-                        currentMatchIndex.value = -1;
-                    }
+                    if (results.length) jumpToMatch(0);
+                    else currentMatchIndex.value = -1;
                 };
 
                 const jumpToMatch = (index) => {
                     currentMatchIndex.value = index;
-                    const result = searchResults.value[index];
-                    
-                    // 展开对应章节
-                    if (!chapters.value[result.chapterIndex].isExpanded) {
-                        toggleChapter(result.chapterIndex);
-                    } else {
-                        scrollToChapter(result.chapterIndex);
-                    }
-
-                    // 滚动到具体位置 (需要等待 DOM 更新)
-                    nextTick(() => {
-                        const el = document.getElementById(`match-${index}`);
-                        if (el) {
-                            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        }
-                    });
+                    scrollToChapter(searchResults.value[index].chapterIndex, index);
                 };
 
                 const nextMatch = () => {
@@ -1683,25 +1624,8 @@
                    }, () => {
                        const result = searchResults.value[currentMatchIndex.value];
                        const chapter = chapters.value[result.chapterIndex];
-                       
-                       let matchCountInPrevChapters = 0;
-                       for(let i=0; i<result.chapterIndex; i++) {
-                           matchCountInPrevChapters += (chapters.value[i].content.match(new RegExp(searchQuery.value, 'gi')) || []).length;
-                       }
-                       
-                       const localMatchIndex = currentMatchIndex.value - matchCountInPrevChapters;
-                       
-                       let count = 0;
-                       const regex = new RegExp(searchQuery.value, 'gi');
-                       chapter.content = chapter.content.replace(regex, (match) => {
-                           if (count === localMatchIndex) {
-                               count++;
-                               return replaceQuery.value;
-                           }
-                           count++;
-                           return match;
-                       });
-                       
+                       chapter.content = chapter.content.slice(0, result.start) + replaceQuery.value + chapter.content.slice(result.end);
+                       chapter.wordCount = chapter.content.length;
                        saveData();
                        showToast('替换成功', 'success');
                        performSearch();
@@ -1719,13 +1643,14 @@
                        iconBg: 'bg-orange-100',
                        iconColor: 'text-orange-500',
                    }, () => {
-                       const regex = new RegExp(searchQuery.value, 'gi');
+                       const regex = searchPattern.value;
                        let count = 0;
                        chapters.value.forEach(chapter => {
                            const matches = chapter.content.match(regex);
                            if (matches) {
                                count += matches.length;
                                chapter.content = chapter.content.replace(regex, replaceQuery.value);
+                               chapter.wordCount = chapter.content.length;
                            }
                        });
                        
@@ -1735,75 +1660,32 @@
                    });
                 };
 
-                const updateChapterHeight = (index) => {
-                    nextTick(() => {
-                        const chapter = chapters.value[index];
-                        const el = document.getElementById('chapter-content-' + index);
-                        if (el && chapter.isExpanded) {
-                            // 强制重绘以获取准确高度
-                            chapter.contentHeight = el.scrollHeight;
-                        }
-                    });
-                };
-
-                const toggleChapterComments = (index) => {
+                const toggleChapterComments = index => {
                     const chapter = chapters.value[index];
                     chapter.showComments = !chapter.showComments;
-                    updateChapterHeight(index);
                 };
 
-                const toggleChapter = (index) => {
+                const toggleChapter = index => {
                     const chapter = chapters.value[index];
-                    const isCurrentlyExpanded = chapter.isExpanded;
-
-                    // 先关闭所有其他章节
-                    chapters.value.forEach((c, i) => {
-                        if (i !== index) {
-                            c.isExpanded = false;
-                            c.contentHeight = 0;
-                        }
-                    });
-
-                    // 切换目标章节的状态
-                    chapter.isExpanded = !isCurrentlyExpanded;
-
-                    if (chapter.isExpanded) {
-                        updateChapterHeight(index);
-                        // 延迟滚动，等待折叠动画完成
-                        setTimeout(() => {
-                            scrollToChapter(index);
-                        }, 400); // 匹配展开动画的时长
-                    } else {
-                        // 折叠时，将高度明确设置为 0
-                        chapter.contentHeight = 0;
-                    }
+                    if (chapter.isExpanded) chapter.isExpanded = false;
+                    else scrollToChapter(index);
                 };
 
-                const scrollToChapter = (index) => {
-                    currentChapterIndex.value = index;
-
-                    // 确保目标章节是展开的，其他是折叠的
-                    chapters.value.forEach((c, i) => {
-                        c.isExpanded = (i === index);
-                        if (i !== index) {
-                            c.contentHeight = 0;
-                        }
-                    });
-
-                    // 计算新展开章节的高度并滚动
-                    updateChapterHeight(index);
-
-                    // 延迟滚动以等待所有动画完成，确保 offsetTop 计算准确
-                    setTimeout(() => {
-                        const chapterEl = document.getElementById('chapter-' + index);
-                        if (chapterEl) {
-                            const topPos = chapterEl.offsetTop - (isMobile.value ? 80 : 20);
-                            mainScroll.value.scrollTo({
-                                top: topPos,
-                                behavior: 'smooth'
-                            });
-                        }
-                    }, 400); // 匹配展开动画时长
+                // 等实际展开结束，只响应最后一次定位。搜索结果和章首共用一次滚动。
+                let scrollRequest = 0;
+                const scrollToChapter = async (index, matchIndex) => {
+                    const chapter = chapters.value[index];
+                    const request = ++scrollRequest;
+                    chapters.value.forEach(c => { c.isExpanded = c === chapter; });
+                    await nextTick();
+                    const row = document.getElementById('chapter-' + index);
+                    if (!row) return;
+                    const accordion = row.querySelector('.chapter-accordion');
+                    await Promise.allSettled(accordion.getAnimations().map(animation => animation.finished));
+                    if (request !== scrollRequest || !chapter.isExpanded || chapters.value[index] !== chapter) return;
+                    const match = matchIndex == null ? null : row.querySelector('#match-' + matchIndex);
+                    if (match) match.scrollIntoView({ block: 'center' });
+                    else mainScroll.value.scrollTo({ top: row.offsetTop - (isMobile.value ? 80 : 20) });
                 };
 
                 const scrollToTop = () => {
@@ -1941,11 +1823,9 @@
                    }, () => {
                        // 用户确认后，才开始读取和解析文件
                        const reader = new FileReader();
-                       reader.onload = (e) => {
+                       reader.onload = async (e) => {
                            try {
-                               const content = e.target.result;
-                               parseAndLoadImportedContent(content);
-                               showToast('小说导入成功', 'success');
+                               if (await parseAndLoadImportedContent(e.target.result)) showToast('小说导入成功', 'success');
                            } catch (err) {
                                console.error("导入失败:", err);
                                openConfirmModal({
@@ -1969,10 +1849,7 @@
                 };
 
                 const parseAndLoadImportedContent = (content) => {
-                   // 1. 创建新书
-                   const newId = createNewBook();
-                   
-                   // 2. 解析内容
+                   // 解析成功后再把书放入书架。
                    let newNovel = { title: '', worldView: '', negativePrompt: '', isAdultMode: false };
                    let newChapters = [];
 
@@ -2083,22 +1960,17 @@
                            isExpanded: false,
                            showSummary: false,
                            summary: summariesMap[index] || '', // 从映射中获取摘要
-                           contentHeight: 0, // 为动画增加高度属性
+                           id: window.RPHubUtils.generateUUID(),
                            comments: [],
                            isGeneratingComments: false,
                            showComments: false
                        });
                    });
 
-                   // 3. 更新新书数据
-                   const bookIndex = books.value.findIndex(b => b.id === newId);
-                   books.value[bookIndex].novel = newNovel;
-                   books.value[bookIndex].chapters = newChapters;
-                   books.value[bookIndex].characters = newCharacters; // 更新角色数据
-
-                   // 4. 切换到新书
+                   const newId = createNewBook();
+                   Object.assign(books.value.at(-1), { novel: newNovel, chapters: newChapters, characters: newCharacters });
                    loadBook(newId);
-                   saveData();
+                   return saveData();
                 };
 
                 const clearAll = () => {
@@ -2134,24 +2006,46 @@
                     });
                     return novelStorageDbPromise;
                 };
-                const novelStorageGet = async key => {
-                    const storageDb = await openNovelStorage();
+                const readLibrary = async () => {
+                    const db = await openNovelStorage();
                     return new Promise((resolve, reject) => {
-                        const request = storageDb.transaction('store', 'readonly').objectStore('store').get(key);
-                        request.onsuccess = () => resolve(request.result);
+                        const store = db.transaction('store').objectStore('store');
+                        const request = store.get(NOVEL_LIBRARY_STORAGE_KEY);
                         request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const library = request.result;
+                            if (library?.version !== 2) return resolve(library);
+                            const rows = store.getAll(IDBKeyRange.bound([NOVEL_LIBRARY_STORAGE_KEY], [NOVEL_LIBRARY_STORAGE_KEY, []]));
+                            rows.onerror = () => reject(rows.error);
+                            rows.onsuccess = () => {
+                                const byId = new Map(rows.result.map(book => [book.id, book]));
+                                const books = library.ids.map(id => byId.get(id));
+                                if (books.some(book => !book)) return reject(new Error('书架数据不完整'));
+                                resolve({ ...library, books });
+                            };
+                        };
                     });
                 };
-                const novelStorageSet = async (key, value) => {
-                    const storageDb = await openNovelStorage();
+
+                // 书架和修改的书一起提交，其他书的正文不用复制或重写。
+                const writeLibrary = async (library, changed, removed) => {
+                    const db = await openNovelStorage();
                     return new Promise((resolve, reject) => {
-                        const transaction = storageDb.transaction('store', 'readwrite');
-                        transaction.objectStore('store').put(value, key);
-                        transaction.oncomplete = () => resolve();
-                        transaction.onerror = () => reject(transaction.error);
+                        const transaction = db.transaction('store', 'readwrite');
+                        const store = transaction.objectStore('store');
+                        transaction.oncomplete = () => resolve(true);
                         transaction.onabort = () => reject(transaction.error);
+                        try {
+                            store.put(library, NOVEL_LIBRARY_STORAGE_KEY);
+                            for (const book of changed) store.put(book, [NOVEL_LIBRARY_STORAGE_KEY, book.id]);
+                            if (removed) store.delete([NOVEL_LIBRARY_STORAGE_KEY, removed]);
+                        } catch (error) {
+                            transaction.abort();
+                            reject(error);
+                        }
                     });
                 };
+
                 const readRPHubSettings = () => new Promise((resolve, reject) => {
                     let request;
                     try {
@@ -2300,50 +2194,45 @@
                     await fetchModels();
                 };
 
-                const saveData = async () => {
-                    // 1. 更新当前书籍在 books 数组中的数据
-                    if (currentBookId.value) {
-                        const bookIndex = books.value.findIndex(b => b.id === currentBookId.value);
-                        if (bookIndex !== -1) {
-                            books.value[bookIndex] = {
-                                ...books.value[bookIndex],
-                                title: novel.value.title || '无题',
-                                lastModified: Date.now(),
-                                novel: JSON.parse(JSON.stringify(novel.value)),
-                                characters: JSON.parse(JSON.stringify(structuredCharacters.value)),
-                                chapters: JSON.parse(JSON.stringify(chapters.value)),
-                                localSettings: {
-                                    providerId: settings.value.providerId,
-                                    model: settings.value.model,
-                                    reviewModel: settings.value.reviewModel,
-                                    commentModel: settings.value.commentModel
-                                },
-                                wordCountTarget: wordCountTarget.value,
-                                wordCount: totalWordCount.value
-                            };
-                        }
-                    }
-
-                    // 2. 保存同步后的供应商和当前选择
-                    globalSettings.value.providers = JSON.parse(JSON.stringify(apiProviders.value));
-                    globalSettings.value.activeProviderId = settings.value.providerId || '';
-
-                    // 3. 保存整个库
-                    const library = {
-                        version: 1,
-                        currentBookId: currentBookId.value,
-                        globalSettings: globalSettings.value,
-                        books: books.value
+                const saveData = async ({ selected = currentBookId.value, removed } = {}) => {
+                    const index = books.value.findIndex(book => book.id === currentBookId.value);
+                    if (index < 0) return false;
+                    const book = JSON.parse(JSON.stringify({
+                        ...books.value[index],
+                        title: novel.value.title || '无题',
+                        lastModified: Date.now(),
+                        novel: Vue.toRaw(novel.value),
+                        characters: Vue.toRaw(structuredCharacters.value),
+                        chapters: Vue.toRaw(chapters.value),
+                        localSettings: {
+                            providerId: settings.value.providerId,
+                            model: settings.value.model,
+                            reviewModel: settings.value.reviewModel,
+                            commentModel: settings.value.commentModel
+                        },
+                        wordCountTarget: wordCountTarget.value,
+                        wordCount: totalWordCount.value
+                    }));
+                    books.value[index] = book;
+                    const global = {
+                        providers: JSON.parse(JSON.stringify(apiProviders.value)),
+                        activeProviderId: settings.value.providerId || ''
                     };
+                    globalSettings.value = global;
                     try {
-                        await novelStorageSet(NOVEL_LIBRARY_STORAGE_KEY, JSON.parse(JSON.stringify(library)));
+                        return await writeLibrary({
+                            version: 2, currentBookId: selected, globalSettings: global,
+                            ids: books.value.map(item => item.id)
+                        }, [book], removed);
                     } catch (error) {
                         console.error('小说生成数据保存失败:', error);
+                        showToast('书籍保存失败，请重试', 'error');
+                        return false;
                     }
                 };
 
                 const createNewBook = () => {
-                    const newId = 'book_' + Date.now();
+                    const newId = 'book_' + window.RPHubUtils.generateUUID();
                     const newBook = {
                         id: newId,
                         title: '新书',
@@ -2375,16 +2264,16 @@
 
                     currentBookId.value = id;
                     
-                    // 深拷贝以断开引用
-                    novel.value = JSON.parse(JSON.stringify(book.novel));
-                    structuredCharacters.value = JSON.parse(JSON.stringify(book.characters));
-                    chapters.value = JSON.parse(JSON.stringify(book.chapters));
+                    const data = Vue.toRaw(book);
+                    novel.value = structuredClone(data.novel);
+                    structuredCharacters.value = structuredClone(data.characters);
+                    chapters.value = structuredClone(data.chapters);
                     
                     // 恢复 UI 状态
                     chapters.value.forEach(c => {
                         c.isExpanded = false;
                         c.showSummary = false;
-                        c.contentHeight = 0;
+                        c.id ||= window.RPHubUtils.generateUUID();
                         c.isGeneratingComments = false; // 强制重置生成状态
                     });
 
@@ -2404,55 +2293,60 @@
                     return true;
                 };
 
-                const switchBook = (id) => {
-                    if (id === currentBookId.value) return;
-                    // 切换前先保存当前状态（虽然 saveData 在输入时会触发，但为了保险）
+                const addBook = () => {
+                    loadBook(createNewBook());
                     saveData();
-                    if (loadBook(id)) {
-                        showToast(`已切换至《${novel.value.title || '无题'}》`, 'success');
-                    }
+                };
+
+                const switchBook = async id => {
+                    if (id === currentBookId.value || !await saveData({ selected: id })) return;
+                    if (loadBook(id)) showToast('已切换至《' + (novel.value.title || '无题') + '》', 'success');
                 };
 
                 const deleteBook = (id) => {
                     openDeleteConfirm({
                         title: '删除书籍',
                         message: '确定要删除这本书吗？此操作不可恢复。'
-                    }, () => {
+                    }, async () => {
                         const index = books.value.findIndex(b => b.id === id);
-                        if (index !== -1) {
-                            books.value.splice(index, 1);
-                            
-                            // 如果删除的是当前书籍
-                            if (id === currentBookId.value) {
-                                if (books.value.length > 0) {
-                                    loadBook(books.value[0].id);
-                                } else {
-                                    // 如果没有书了，创建一本新的
-                                    const newId = createNewBook();
-                                    loadBook(newId);
-                                }
-                            }
-                            saveData();
+                        if (index < 0) return;
+                        const active = id === currentBookId.value;
+                        const [removed] = books.value.splice(index, 1);
+                        const empty = !books.value.length;
+                        if (active) loadBook(empty ? createNewBook() : books.value[0].id);
+                        if (await saveData({ removed: id })) {
                             showToast('书籍已删除', 'success');
+                        } else {
+                            if (empty) books.value.shift();
+                            books.value.splice(index, 0, removed);
+                            if (active) loadBook(id);
                         }
                     });
                 };
 
                 const loadData = async () => {
                     try {
-                        const library = await novelStorageGet(NOVEL_LIBRARY_STORAGE_KEY);
+                        const library = await readLibrary();
                         if (library && Array.isArray(library.books) && library.books.length) {
                             globalSettings.value = {
                                 providers: Array.isArray(library.globalSettings?.providers) ? library.globalSettings.providers : [],
                                 activeProviderId: library.globalSettings?.activeProviderId || ''
                             };
                             apiProviders.value = JSON.parse(JSON.stringify(globalSettings.value.providers));
+                            if (library.version !== 2) {
+                                await writeLibrary({
+                                    version: 2, currentBookId: library.currentBookId,
+                                    globalSettings: library.globalSettings, ids: library.books.map(book => book.id)
+                                }, library.books);
+                            }
                             books.value = library.books;
                             if (!loadBook(library.currentBookId)) loadBook(books.value[0].id);
                             return;
                         }
                     } catch (error) {
                         console.error('小说生成数据读取失败:', error);
+                        showToast('书架读取失败，请刷新重试', 'error');
+                        return false;
                     }
 
                     const newId = createNewBook();
@@ -2686,15 +2580,12 @@ ${charPrompt}
                                 wordCount: content.length,
                                 isExpanded: true,
                                 showSummary: false,
-                                contentHeight: 0,
+                                id: window.RPHubUtils.generateUUID(),
                                 comments: [],
                                 isGeneratingComments: false
                             });
 
-                            // 确保 DOM 更新后计算高度并滚动，解决生成后内容折叠的问题
-                            nextTick(() => {
-                                scrollToChapter(newChapterIndex);
-                            });
+                            scrollToChapter(newChapterIndex);
 
                             streamContent.value = '';
                             nextChapterPrompt.value = '';
@@ -2733,10 +2624,8 @@ ${charPrompt}
                 };
 
                 onMounted(() => {
-                    loadData().then(() => syncRPHubAndModels(false));
+                    loadData().then(loaded => loaded !== false && syncRPHubAndModels(false));
                     window.addEventListener('resize', handleResize);
-                    // 初始化 Tab 滑块
-                    nextTick(() => updateTabSlider());
                 });
 
                 return {
@@ -2756,9 +2645,8 @@ ${charPrompt}
                     toggleAdultMode, toggleChapterComments, likeComment, likeReply,
                     searchQuery, replaceQuery, searchResults, currentMatchIndex, hasSearched,
                     performSearch, replaceCurrentMatch, replaceAll, nextMatch, prevMatch, jumpToMatch,
-                    tabRefs, tabSliderStyle, onListBeforeEnter, onListEnter, onListLeave,
-                    reviewTabRefs, reviewTabSliderStyle,
-                    books, currentBookId, createNewBook, switchBook, deleteBook
+                    tabSliderStyle, isMobile,
+                    books, currentBookId, addBook, switchBook, deleteBook
                 };
             }
         }).mount('#app');

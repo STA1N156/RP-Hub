@@ -6,7 +6,7 @@
     <script src="assets/js/theme.js"></script>
     <meta name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content">
-    <meta name="rphub-update-api" content="https://rphub-presence.zeabur.app">
+    <meta name="rphub-update-api" content="https://rph.sta1n.ai/">
     <title>RP Hub</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -277,14 +277,16 @@
                     </div>
 
                     <template v-if="currentCharacter && chatHistory.length > 0">
-                    <template v-for="({ msg, index }, displayIndex) in displayedChatMessages" :key="index">
+                    <chat-message-row v-for="({ msg, index }, displayIndex) in displayedChatMessages" :key="index" v-memo="[msg, displayIndex % 5]">
                     <div ref="messageElements"
                         :data-role="msg.role"
                         :data-chat-index="index"
-                        v-show="!(msg.role === 'assistant' && index === chatHistory.length - 1 && isThinking && !(msg.reasoning || parseCot(msg.content).cot || parseCot(msg.content).main || (msg.toolCalls && msg.toolCalls.length)))"
+                        v-show="!(msg.role === 'assistant' && index === chatHistory.length - 1 && isThinking && !(msg.reasoning || parseMessage(msg).cot || parseMessage(msg).main || (msg.toolCalls && msg.toolCalls.length)))"
                         :class="['flex w-full scroll-reveal-container', settings.immersiveMode ? 'immersive-message-row' : 'standard-message-row', msg.isSelf ? 'justify-end' : 'justify-start', msg.skipReveal ? 'reveal-active' : (settings.immersiveMode ? 'scroll-reveal-center' : (msg.isSelf ? 'scroll-reveal-right' : 'scroll-reveal-left'))]"
                         :style="{ transitionDelay: (displayIndex % 5) * 50 + 'ms' }">
-                        <div
+                        <div v-if="offscreenRowHeights.has(msg) && !msg.isEditing_Message"
+                            :style="{ height: offscreenRowHeights.get(msg) + 'px' }"></div>
+                        <div v-else
                             :class="['flex centered-message-shell max-w-[99%]', settings.immersiveMode ? 'immersive-message-shell' : 'standard-message-shell', messageUsesWideLayout(msg) || msg.isEditing_Message ? 'w-full' : '', msg.isSelf ? 'flex-row-reverse' : 'flex-row']">
                             <!-- Avatar -->
                             <div v-show="!settings.immersiveMode"
@@ -358,7 +360,7 @@
                                             </div>
                                         </div>
 
-                                        <div v-else class="message-content-wrapper" @click="openMemoryCitation"
+                                        <div v-else :key="msg.id || currentCharacter.uuid" class="message-content-wrapper" @click="openMemoryCitation"
                                             :class="{'w-full': messageUsesWideLayout(msg), 'has-user-images': msg.role === 'user' && Array.isArray(msg.imageAttachments) && msg.imageAttachments.length}">
                                             <div v-if="msg.role === 'user' && Array.isArray(msg.imageAttachments) && msg.imageAttachments.length"
                                                 :class="['grid gap-1.5 p-1', msg.imageAttachments.length === 1 ? 'grid-cols-1 w-fit' : 'grid-cols-2 w-[min(24rem,78vw)]']">
@@ -372,7 +374,7 @@
                                                 <div class="cot-ui native-thinking-card summary-timeline-card"
                                                     :class="{ 'is-live': isMessageThinkingOrRunning(msg), 'is-open': isThinkingSummaryOpen(msg) }">
                                                     <button type="button" class="cot-header native-thinking-header justify-between"
-                                                        @click="toggleThinkingSummary(msg)">
+                                                        :aria-expanded="isThinkingSummaryOpen(msg)" @click="toggleThinkingSummary(msg)">
                                                         <div class="flex items-center min-w-0">
                                                             <span v-if="isMessageThinkingOrRunning(msg)" class="live-dots thinking-summary-dots mr-2" aria-hidden="true"><i></i><i></i><i></i></span>
                                                             <svg v-else class="w-3.5 h-3.5 mr-2 flex-shrink-0 thinking-summary-bulb" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -425,7 +427,7 @@
                                                                                     </svg>
                                                                                 </span>
                                                                             </summary>
-                                                                            <div class="mt-2 bg-gray-50 border border-gray-100/60 rounded-xl p-3 text-[13px] text-gray-700 overflow-x-auto custom-scrollbar shadow-inner select-text"
+                                                                            <div v-if="msg.hasOpenedSummaryDetail" class="mt-2 bg-gray-50 border border-gray-100/60 rounded-xl p-3 text-[13px] text-gray-700 overflow-x-auto custom-scrollbar shadow-inner select-text"
                                                                                 :class="{ 'timeline-thinking-detail': step.type === 'thinking' }">
                                                                                 <div v-if="step.type === 'thinking'" class="markdown-body"
                                                                                     :style="settings.fontSize ? { fontSize: (settings.fontSize - 1.5) + 'px' } : {}"
@@ -478,15 +480,15 @@
                                                 <ui-template-pending></ui-template-pending>
                                             </div>
                                             <!-- Main Part -->
-                                            <template v-if="parseCot(msg.content).main">
+                                            <template v-if="parseMessage(msg).main">
                                                 <template
                                                     v-if="index === chatHistory.length - 1 && isGenerating">
-                                                    <div v-if="processMainContent(parseCot(msg.content).main, true).text"
+                                                    <div v-if="streamingContent.text"
                                                         class="markdown-body"
                                                         :style="settings.fontSize ? { fontSize: settings.fontSize + 'px' } : {}"
-                                                        v-html="renderMarkdown(processMainContent(parseCot(msg.content).main, true).text, msg.role)">
+                                                        v-html="renderMarkdown(streamingContent.text, msg.role)">
                                                     </div>
-                                                    <div v-if="processMainContent(parseCot(msg.content).main, true).showSpinner"
+                                                    <div v-if="streamingContent.showSpinner"
                                                         class="flex flex-col items-center justify-center p-8 w-full mt-2 gap-4 opacity-90">
                                                         <div class="ui-build-dots" aria-hidden="true"><i></i><i></i><i></i></div>
                                                         <span
@@ -497,7 +499,7 @@
                                                 <template v-else>
                                                     <div class="markdown-body"
                                                         :style="settings.fontSize ? { fontSize: settings.fontSize + 'px' } : {}"
-                                                        v-html="renderMarkdown(processMainContent(parseCot(msg.content).main, false).text, msg.role)">
+                                                        v-html="renderMarkdown(stripUiTemplateUpdateBlock(parseMessage(msg).main), msg.role)">
                                                     </div>
                                                 </template>
                                             </template>
@@ -520,9 +522,9 @@
                                     </div>
 
                                     <!-- Message Actions -->
-                                    <div v-if="!msg.isEditing_Message && !isMessageThinkingOrRunning(msg) && !(index === chatHistory.length - 1 && !msg.isSelf && isGenerating) && !(msg.isSelf && isConversationBusy && !chatHistory.slice(index + 1).some(m => m.isSelf))"
+                                    <div v-if="!msg.isEditing_Message && !isMessageThinkingOrRunning(msg) && !(index === chatHistory.length - 1 && !msg.isSelf && isGenerating) && !(msg.isSelf && isConversationBusy && index === lastSelfIndex)"
                                         :class="['message-action-bar absolute bottom-0 -mb-9 md:-mb-10 flex items-center transition-opacity duration-200', msg.isSelf ? 'right-0' : 'left-0', isStyleFilterDetailsOpen(msg, index) ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100']">
-                                        <button v-if="index === chatHistory.length - 1 && (msg.role === 'user' || chatHistory.slice(0, index).some(m => m.role === 'user'))"
+                                        <button v-if="index === chatHistory.length - 1 && (msg.role === 'user' || chatHistory.some(m => m.role === 'user'))"
                                             @click="regenerateMessage(index)"
                                             class="message-action-button"
                                             title="重新生成">
@@ -610,7 +612,7 @@
 
                         </div>
                     </div>
-                    </template>
+                    </chat-message-row>
                     </template>
 
                     <!-- Typing Indicator -->
@@ -734,24 +736,14 @@
                                             <span class="w-4 flex-none" aria-hidden="true"></span>
                                         </button>
                                     </div>
-                                    <div class="flex flex-col gap-2 rounded-xl bg-gray-50 px-3 py-2.5">
-                                        <div class="min-w-0">
-                                            <div class="mb-1 flex flex-wrap items-center justify-between gap-x-1 text-xs">
-                                                <span class="font-bold text-gray-500">推理强度</span>
-                                                <span class="font-semibold text-gray-500">{{ reasoningEffortLabel }}</span>
-                                            </div>
-                                            <input v-model.number="reasoningEffortSlider" type="range" min="0" max="5" step="1"
-                                                class="compact-range block w-full appearance-none cursor-pointer accent-primary-500"
-                                                aria-label="推理强度">
+                                    <div class="min-w-0 rounded-xl bg-gray-50 px-3 py-2.5">
+                                        <div class="mb-1 flex flex-wrap items-center justify-between gap-x-1 text-xs">
+                                            <span class="font-bold text-gray-500">推理强度</span>
+                                            <span class="font-semibold text-gray-500">{{ reasoningEffortLabel }}</span>
                                         </div>
-                                        <div class="min-w-0 border-t border-gray-200/70 pt-2">
-                                            <div class="mb-1 flex flex-wrap items-center justify-between gap-x-1 text-xs">
-                                                <span class="font-bold text-gray-500">温度</span>
-                                                <span class="font-mono font-semibold text-gray-500 tabular-nums">{{ Number(settings.temperature).toFixed(2) }}</span>
-                                            </div>
-                                            <input v-model.number="settings.temperature" type="range" min="0" max="1" step="0.01"
-                                                class="compact-range block w-full appearance-none cursor-pointer accent-primary-500" aria-label="温度">
-                                        </div>
+                                        <input v-model.number="reasoningEffortSlider" type="range" min="0" max="5" step="1"
+                                            class="compact-range block w-full appearance-none cursor-pointer accent-primary-500"
+                                            aria-label="推理强度">
                                     </div>
                                     <div class="flex flex-col gap-1 rounded-xl bg-gray-50">
                                         <label class="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl bg-gray-50 px-2.5 py-2.5 text-xs font-semibold text-gray-600 whitespace-nowrap transition-colors hover:bg-gray-100">
@@ -1570,6 +1562,17 @@
                                             <custom-select v-model="settings.imageSize" :options="imageSizeOptions"
                                                 button-class="settings-control"
                                                 menu-class="text-sm">
+                                                <template #option="{ option }">
+                                                    <span class="flex items-center gap-2.5">
+                                                        <span class="grid h-6 w-6 place-items-center" aria-hidden="true">
+                                                            <span class="rounded-[4px] border-2 border-current bg-primary-500/10 opacity-80"
+                                                                :class="option.ratio[0] > option.ratio[1] ? 'w-full' : 'h-full'"
+                                                                :style="{ aspectRatio: option.ratio.join('/') }"></span>
+                                                        </span>
+                                                        {{ option.label }}
+                                                        <span class="text-xs font-medium tabular-nums opacity-75">{{ option.ratio.join(':') }}</span>
+                                                    </span>
+                                                </template>
                                             </custom-select>
                                         </div>
 
@@ -1653,16 +1656,34 @@
                                     </svg>
                                     高级参数
                                 </h4>
-                                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    <!-- Font Size Setting -->
-                                    <div
-                                        class="min-w-0">
-                                        <label
-                                            class="settings-label">对话字体大小</label>
-                                        <custom-select v-model="settings.fontSize" :options="fontSizeOptions"
-                                            button-class="settings-control"
-                                            menu-class="text-sm">
-                                        </custom-select>
+                                <div class="grid grid-cols-1 items-center gap-4 md:grid-cols-2">
+                                    <div class="min-w-0">
+                                        <div class="settings-label">
+                                            <label for="chat-font-size">对话字体大小</label>
+                                            <output for="chat-font-size" class="float-right tabular-nums text-primary-600">{{ settings.fontSize }} px</output>
+                                        </div>
+                                        <div class="flex items-center gap-3">
+                                            <button type="button" class="settings-action settings-action--icon !border-0" aria-label="减小对话字号"
+                                                :disabled="settings.fontSize <= fontSizeRange.min" @click="settings.fontSize--">
+                                                <span class="text-xs">A</span>
+                                            </button>
+                                            <input id="chat-font-size" type="range" class="compact-range min-w-0 flex-1 cursor-pointer appearance-none"
+                                                v-model.number="settings.fontSize" :min="fontSizeRange.min" :max="fontSizeRange.max" step="1"
+                                                :aria-valuetext="settings.fontSize + ' 像素'"
+                                                :style="{ '--progress': (settings.fontSize - fontSizeRange.min) / (fontSizeRange.max - fontSizeRange.min) * 100 + '%' }">
+                                            <button type="button" class="settings-action settings-action--icon !border-0" aria-label="增大对话字号"
+                                                :disabled="settings.fontSize >= fontSizeRange.max" @click="settings.fontSize++">
+                                                <span class="text-xl">A</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div class="flex min-w-0 min-h-[7.25rem] items-center rounded-2xl bg-gray-100/75 p-3"
+                                        :class="{ 'standard-message-shell': !settings.immersiveMode }" aria-hidden="true">
+                                        <div class="msg-bubble-glass overflow-hidden text-sm md:text-base leading-relaxed">
+                                            <div class="markdown-body" :style="{ fontSize: settings.fontSize + 'px' }">
+                                                <p>TA抬起头，望向你。<br>“要一起去看海吗？”</p>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -1946,7 +1967,7 @@
                 </div>
             </div>
 
-            <token-usage-view :show="currentView === 'usage'" :history-length="tokenUsageHistory.length"
+            <token-usage-view v-if="currentView === 'usage'" :history-length="tokenUsageHistory.length"
                 :filter="tokenUsageFilter" :time-filter="tokenUsageTimeFilter"
                 :show-time-filter="showTokenUsageTimeFilter" :time-filter-label="tokenUsageTimeFilterLabel"
                 :time-filter-options="tokenUsageTimeFilterOptions" :stats="tokenUsageStats"
@@ -2435,9 +2456,9 @@
             :messages="lastContextMessages" @close="showContextViewerModal = false"></context-viewer-modal>
 
         <story-branch-modal :show="showStoryBranchModal" :current-branch="currentStoryBranch"
-            :branches="storyBranches" :route-map="storyRouteMap" :dragging="storyRouteMapDragging"
-            :selected-node="selectedStoryRouteNode" :switching="storyBranchSwitching"
-            :can-delete="selectedStoryRouteCanDelete" :show-name-editor="showStoryBranchNameEditor"
+            :branches="storyBranches" :route-map="showStoryBranchModal ? storyRouteMap : undefined" :dragging="storyRouteMapDragging"
+            :selected-node="showStoryBranchModal ? selectedStoryRouteNode : null" :switching="storyBranchSwitching"
+            :can-delete="showStoryBranchModal && selectedStoryRouteCanDelete" :show-name-editor="showStoryBranchNameEditor"
             :name-draft="storyBranchNameDraft" @close="showStoryBranchModal = false"
             @start-drag="startStoryRouteDrag" @move-drag="moveStoryRouteDrag" @end-drag="endStoryRouteDrag"
             @select-node="handleStoryRouteNodeClick" @switch-branch="switchStoryBranch"

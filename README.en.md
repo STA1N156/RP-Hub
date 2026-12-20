@@ -39,7 +39,7 @@ The API must allow requests from your browser page through CORS. A working webpa
 - **Secondary Compression**: Individual summaries are kept for the most recent **25 turns**. Earlier history is compressed in groups of **5 turn positions**. Confirmed empty turns without response text can be skipped; turns with response text but failed summaries must be filled in. Original per-turn summaries remain stored after compression. Enhanced retrieval uses those per-turn summaries, not the compressed groups.
 - **Backfill**: A dialog shows progress and estimated completion times for per-turn summaries, embeddings, and secondary compression as needed. Enhanced Mode requires an embedding model for backfill. After changing embedding models, regenerate the embeddings. Background backfill waits for the current response to finish before continuing.
 
-A message and a turn are different units: one user input followed by one AI response normally counts as two messages and one turn. Legacy Vector Mode settings migrate to Enhanced Mode, but old response chunks do not automatically become the new vector memories. Storage Management counts them as unused leftovers that can be removed after user confirmation.
+A message and a turn are different units: one user input followed by one AI response normally counts as two messages and one turn. Legacy Vector Mode settings migrate to Enhanced Mode, but old response chunks do not automatically become the new vector memories and are no longer used.
 
 ### Tools
 
@@ -75,22 +75,25 @@ RP-Hub/
 │       ├── core-utils.js          # Shared utilities, character card handling, and configuration
 │       ├── api-utils.js           # HTTP, streaming, tool calls, and empty-response retries
 │       ├── data-services.js       # Storage, memory, context, branches, and UI state
-│       ├── runtime-services.js    # Message rendering, usage tracking, and storage management
+│       ├── runtime-services.js    # Message rendering and usage tracking
+│       ├── cloud-backup.js        # Backup & transfer: characters and chats to the cloud, restored elsewhere with a key
 │       ├── tailwind-theme.js      # Shared Tailwind config; colors read theme.css tokens
 │       ├── theme.js               # Theme persistence and embedded page synchronization
 │       ├── update-check.js        # Optional remote version checks
 │       ├── ui-components.js       # Navigation, selectors, dialogs, and page components
 │       └── app.js                 # Main application logic and page state
-├── presence-server/               # Optional update-check service, not a chat backend
+├── presence-server/               # Optional update-check and cloud backup service, not a chat backend
 │   └── README.md                  # Deployment, environment variables, and endpoints
 ├── LICENSE
 ├── README.en.md                   # English documentation
 └── README.md                      # Chinese documentation (default)
 ```
 
-### Optional Update-Check Service
+### Optional Update-Check and Cloud Backup Service
 
-Set the service URL in `rphub-update-api` in `index.html`; leave it empty to disable remote version checks. The main page checks approximately every 20 seconds while visible. Failures do not affect chat. The service does not store chats, character cards, or API keys, and no longer tracks online user counts.
+Set the service URL in `rphub-update-api` in `index.html`; leave it empty to disable remote version checks and hide “Backup & Transfer” in Settings. The main page checks the version approximately every 20 seconds while visible. Failures do not affect chat. The service does not track online user counts.
+
+“Backup & Transfer” uploads all character cards and their chats (branches included; summaries, settings and API keys are not) to this service and returns a 16-character key. Entering the key on another device or browser within 15 days merges them there. Uploading again from the same device returns a new key and retires the previous one. One backup is limited to 1GB. Content is deduplicated by SHA-256, so a character card or chat identical to one already on the server is not uploaded again. When restoring, a character whose card is identical to the local one is skipped along with its chats, keeping the local copy; the same character with a different card takes the backup's version; characters that exist only locally are untouched. Backups are not encrypted: the server administrator can read them, and anyone with the key can download the backup.
 
 Deploying the service requires Node.js 20 or later. See [`presence-server/README.md`](./presence-server/README.md) for details. You do not need to deploy it to use the main webpage. If you maintain your own fork, also change the version file URL read by the service to avoid receiving update notifications for the upstream project.
 

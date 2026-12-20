@@ -35,29 +35,102 @@
         body: JSON.stringify(body)
     }).then(response => response.json());
     // XHR rather than fetch, because only XHR reports how much of an upload has been sent.
-    const putPiece = (hash, body, encoding, onFraction) => new Promise((resolve, reject) => {
+    const uploadPiece = (method, hash, body, encoding, onFraction) => new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('PUT', `${apiUrl}/v1/backup/blobs/${hash}`);
+        xhr.open(method, `${apiUrl}/v1/backup/blobs/${hash}`);
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
         xhr.setRequestHeader('X-Blob-Encoding', encoding);
         xhr.upload.onprogress = event => event.lengthComputable && onFraction(event.loaded / event.total);
         xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(readError(xhr.status, xhr.responseText)));
-        xhr.onerror = () => reject(new Error('连不上云端服务，请检查网络后重试'));
+        xhr.onerror = () => reject(new Error('文件上传中断（' + method + '，' + formatMB(body.byteLength) + '），请检查网络和服务器上传限制'));
         xhr.send(body);
     });
     // The server sends pieces gzipped and the browser unpacks them, so the bytes counted here match a piece's size.
-    const downloadPiece = async (key, hash, onBytes = () => {}) => {
+    const downloadPiece = async (key, { hash, size }, onBytes = () => {}) => {
         const reader = (await request(`/v1/backup/${key}/blobs/${hash}`)).body.getReader();
-        const chunks = [];
+        const bytes = new Uint8Array(size);
         let received = 0;
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            chunks.push(value);
+            if (received + value.length > size) throw new Error('备份大小不符，请重新下载');
+            bytes.set(value, received);
             received += value.length;
             onBytes(received);
         }
-        return JSON.parse(await new Blob(chunks).text());
+        if (received !== size || await sha256(bytes) !== hash) throw new Error('备份内容校验失败，请重新下载');
+        return JSON.parse(new TextDecoder().decode(bytes));
+    };
+
+    const transfer = (pieces, label, onProgress, schedule, run) => {
+        const total = pieces.reduce((sum, piece) => sum + piece.size, 0);
+        let done = 0;
+        const report = () => onProgress({ label, percent: total ? done / total * 100 : 100, detail: formatMB(done) + ' / ' + formatMB(total) });
+        report();
+        return schedule(pieces, async piece => {
+            const planned = piece.size;
+            let previous = 0;
+            const advance = bytes => {
+                done += bytes - previous;
+                previous = bytes;
+                report();
+            };
+            await run(piece, advance);
+            if (previous !== planned) advance(planned);
+        });
+    };
+
+    const uploadBatches = async (pieces, run) => {
+        for (let i = 0; i < pieces.length;) {
+            const start = i++;
+            let size = pieces[start].size;
+            while (i < pieces.length && i - start < 3 && size + pieces[i].size <= 4 * MB) size += pieces[i++].size;
+            const tasks = pieces.slice(start, i).map(run);
+            const failed = (await Promise.allSettled(tasks)).find(result => result.status === 'rejected');
+            if (failed) throw failed.reason;
+        }
+    };
+
+    // 比对和恢复共用本次下载的速度记录，跳过的本地数据不参与测速。
+    const createDownloader = key => {
+        let limit = 3, fast = 0;
+        const read = async (piece, report) => {
+            const start = performance.now();
+            const value = await downloadPiece(key, piece, report);
+            // 给大文件留出传输时间。连续一轮较快才加一个，遇到慢请求及时减少。
+            const elapsed = performance.now() - start;
+            const mb = piece.size / MB;
+            fast = elapsed < 300 + mb * 500 ? fast + 1 : 0;
+            if (elapsed > 900 + mb * 3000) limit = Math.max(2, limit - 1);
+            else if (fast >= limit) {
+                limit = Math.min(6, limit + 1);
+                fast = 0;
+            }
+            return value;
+        };
+        const schedule = (pieces, run) => new Promise((resolve, reject) => {
+            // 先传小文件，按解压后大小限制同时处理的数据。超过 4 MB 的单独传。
+            const queue = pieces.slice().sort((a, b) => a.size - b.size);
+            let next = 0, active = 0, bytes = 0, error;
+            const fill = () => {
+                while (!error && active < limit && next < queue.length) {
+                    const piece = queue[next];
+                    if (active && bytes + piece.size > 4 * MB) break;
+                    next++;
+                    active++;
+                    bytes += piece.size;
+                    run(piece).catch(e => { error ||= e; }).finally(() => {
+                        active--;
+                        bytes -= piece.size;
+                        fill();
+                    });
+                }
+                // 失败后等已启动的写入全部结束，再让调用方清理临时数据。
+                if (!active) error ? reject(error) : resolve();
+            };
+            fill();
+        });
+        return { read, schedule };
     };
 
     const encode = value => encoder.encode(JSON.stringify(value ?? null));
@@ -105,7 +178,7 @@
         const total = characters.reduce((count, character) => count + 1 + owners.get(character.uuid).length, 0);
 
         // 1. Every piece is measured and named first, so an oversized backup fails before anything is sent.
-        //    `read` fetches it again for sending, so only one piece at a time is held in memory.
+        //    `read` fetches it again for sending, so only the active batch needs to be encoded.
         const pieces = [];
         let totalBytes = 0;
         const measure = async (piece, value) => {
@@ -131,36 +204,27 @@
         // 2. The server says which pieces it lacks; the rest are skipped.
         const hashes = [...new Set(pieces.map(piece => piece.hash))];
         const missing = new Set();
+        let method = 'PUT';
         for (let index = 0; index < hashes.length; index += 1000) {
-            const { missing: lacking } = await postJson('/v1/backup/check', { hashes: hashes.slice(index, index + 1000) });
-            lacking.forEach(hash => missing.add(hash));
+            const check = await postJson('/v1/backup/check', { hashes: hashes.slice(index, index + 1000) });
+            if (check.uploadMethod === 'POST') method = 'POST';
+            check.missing.forEach(hash => missing.add(hash));
         }
-        const skipped = pieces.filter(piece => !missing.has(piece.hash)).length;
+        const pending = pieces.filter(piece => missing.has(piece.hash));
+        const skipped = pieces.length - pending.length;
 
-        // 3. Only those go up. A chat changed since step 1 goes up as it is now.
-        const sizes = new Map(pieces.map(piece => [piece.hash, piece.size]));
-        const uploadBytes = [...missing].reduce((sum, hash) => sum + sizes.get(hash), 0);
+        // 3. Recheck the hash after reading because chats can change while the backup runs.
         const sent = new Set();
-        let sentBytes = 0;
-        const report = (extra = 0) => onProgress({
-            label: '正在上传',
-            percent: uploadBytes ? (sentBytes + extra) / uploadBytes * 100 : 100,
-            detail: `${formatMB(Math.min(uploadBytes, sentBytes + extra))} / ${formatMB(uploadBytes)}`
-        });
-        report();
-        for (const piece of pieces) {
-            if (!missing.has(piece.hash) || sent.has(piece.hash)) continue;
+        await transfer(pending, '正在上传', onProgress, uploadBatches, async (piece, report) => {
+            if (sent.has(piece.hash)) return;
             const planned = piece.size;
             const bytes = encode(await piece.read());
             Object.assign(piece, { hash: await sha256(bytes), size: bytes.length });
-            if (!sent.has(piece.hash)) {
-                const packed = await gzip(bytes);
-                await putPiece(piece.hash, packed || bytes, packed ? 'gzip' : 'identity', fraction => report(fraction * planned));
-                sent.add(piece.hash);
-            }
-            sentBytes += planned;
-            report();
-        }
+            if (sent.has(piece.hash)) return;
+            sent.add(piece.hash);
+            const packed = await gzip(bytes);
+            await uploadPiece(method, piece.hash, packed || bytes, packed ? 'gzip' : 'identity', fraction => report(fraction * planned));
+        });
         onProgress({ label: '正在生成密钥', percent: 100, detail: '' });
         return { ...await postJson('/v1/backup', { characters: manifest, replaces }), total: pieces.length, skipped };
     };
@@ -176,83 +240,61 @@
         if (key.length !== 16) throw new Error('密钥应为 16 位字母和数字');
         const { characters } = await request(`/v1/backup/${key}`).then(response => response.json());
         const local = new Map(((await storage().getStoredValue('characters')) || []).map(character => [character?.uuid, character]));
-        const plan = { key, added: [], replaced: [], skipped: [] };
-        for (const [index, item] of characters.entries()) {
-            onProgress({ label: '正在比对本机角色卡', percent: index / characters.length * 100, detail: `${index} / ${characters.length} 个` });
-            if (!local.has(item.uuid)) {
-                plan.added.push(item);
-                continue;
+        const files = createDownloader(key);
+        const plan = { files, added: [], replaced: [], skipped: [] };
+        const compare = [];
+        for (const item of characters) (local.has(item.uuid) ? compare : plan.added).push(item);
+        let done = 0;
+        await files.schedule(compare, async item => {
+            const card = local.get(item.uuid);
+            if (await sha256(encode(card)) !== item.hash) {
+                const incoming = await files.read(item);
+                if (!isSameCard(card, incoming)) item.card = incoming;
             }
-            if (await sha256(encode(local.get(item.uuid))) !== item.hash) {
-                // Kept for the restore, which needs it if the card does differ.
-                item.card = await downloadPiece(key, item.hash);
-                if (!isSameCard(local.get(item.uuid), item.card)) {
-                    plan.replaced.push(item);
-                    continue;
-                }
-            }
-            plan.skipped.push(item);
-        }
+            (item.card ? plan.replaced : plan.skipped).push(item);
+            done++;
+            onProgress({ label: '正在比对本机角色卡', percent: done / compare.length * 100, detail: done + ' / ' + compare.length + ' 个' });
+        });
         return plan;
     };
 
-    const applyBackup = async ({ key, added, replaced }, onProgress) => {
-        const {
-            deleteScopedStoredValue, getScopedStoredValue, getStoredValue, setScopedStoredValue, setStoredValue, setWritesPaused
-        } = storage();
+    const applyBackup = async ({ files, added, replaced }, onProgress) => {
+        const { createRestore, getScopedStoredValue, getStoredValue } = storage();
         const items = [...added, ...replaced];
         const entries = items.flatMap(item => item.entries);
-        const totalBytes = [...items, ...entries].reduce((sum, piece) => sum + piece.size, 0);
-        let doneBytes = 0;
-        const report = (extra = 0) => onProgress({
-            label: '正在下载',
-            percent: totalBytes ? (doneBytes + extra) / totalBytes * 100 : 100,
-            detail: `${formatMB(doneBytes + extra)} / ${formatMB(totalBytes)}`
-        });
-        const finish = (piece) => {
-            doneBytes += piece.size;
-            report();
-        };
-        const download = async (piece) => {
-            const value = await downloadPiece(key, piece.hash, report);
-            finish(piece);
-            return value;
-        };
-
-        // Cards are held until the end, so an interrupted restore never lists a character whose chats are missing.
         const incoming = new Map();
-        for (const item of items) {
-            if (item.card) finish(item);
-            incoming.set(item.uuid, item.card || await download(item));
-        }
-        setWritesPaused(true);
+        const restore = createRestore();
         try {
-            for (const entry of entries) {
-                const local = await getScopedStoredValue(entry.name, entry.id);
-                if (local !== undefined && await sha256(encode(local)) === entry.hash) {
-                    finish(entry);
-                    continue;
+            await transfer([...items, ...entries], '正在下载', onProgress, files.schedule, async (piece, report) => {
+                if (piece.uuid) {
+                    incoming.set(piece.uuid, piece.card || await files.read(piece, report));
+                    return;
                 }
-                await setScopedStoredValue(entry.name, entry.id, await download(entry), { clone: false, force: true });
-                // Summaries were made from the chat this one replaces, so they no longer match it.
-                if (entry.name === 'chat') await deleteScopedStoredValue('classic_memories', entry.id);
-            }
+                const { name, id } = piece;
+                const local = await getScopedStoredValue(name, id);
+                if (local !== undefined && await sha256(encode(local)) === piece.hash) return;
+                const value = await files.read(piece, report);
+                if (name === 'chat' && !Array.isArray(value)) throw new Error('备份聊天格式错误');
+                await restore.stage(name, id, value);
+                if (name === 'chat') restore.remove('classic_memories', id);
+            });
             // A replaced character keeps nothing the backup lacks, such as a branch made only here.
             const incomingKeys = new Set(entries.map(entry => `${entry.name}_${entry.id}`));
             const owners = await listScopedEntries(replaced.map(item => item.uuid));
             for (const list of owners.values()) {
                 for (const { name, id } of list) {
                     if (incomingKeys.has(`${name}_${id}`)) continue;
-                    await deleteScopedStoredValue(name, id);
-                    if (name === 'chat') await deleteScopedStoredValue('classic_memories', id);
+                    restore.remove(name, id);
+                    if (name === 'chat') restore.remove('classic_memories', id);
                 }
             }
             const localCharacters = (await getStoredValue('characters')) || [];
             const merged = localCharacters.map(character => incoming.get(character?.uuid) || character);
             added.forEach(item => merged.push(incoming.get(item.uuid)));
-            await setStoredValue('characters', merged, { clone: false, force: true });
+            onProgress({ label: '正在保存到本机', percent: 100, detail: '' });
+            await restore.commit(merged);
         } catch (error) {
-            setWritesPaused(false);
+            await restore.discard();
             throw error;
         }
     };
@@ -298,7 +340,7 @@
 
         const startCloudBackup = () => run(async () => {
             setProgress({ label: '正在保存当前数据', percent: 0, detail: '' });
-            await saveAll();
+            if (!await saveAll()) throw new Error('本地数据未能完整保存，已停止备份');
             const { key, expiresAt, total, skipped, replaced } = await createBackup(setProgress, cloudBackup.key || undefined);
             Object.assign(cloudBackup, { key, expiresAt });
             try {

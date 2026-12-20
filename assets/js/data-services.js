@@ -10,8 +10,7 @@
     let mainDb = null;
     let legacyDb = null;
     let initPromise = null;
-    // A cloud restore pauses the page's own saves so its stale state cannot overwrite what comes in; the page
-    // reloads afterwards. Writes passed `force` still go through.
+    // 恢复提交后立即刷新，期间不再写回页面中的旧状态。
     let writesPaused = false;
 
     const openAppDB = (name, version = DB_VERSION) => new Promise((resolve, reject) => {
@@ -60,10 +59,9 @@
         return mainDb;
     };
 
-    const unwrapForStorage = (value, seen = new WeakMap()) => {
+    const cloneForStorage = (value, seen = new WeakMap()) => {
         if (value === null || typeof value !== 'object') return value;
         const raw = Vue.toRaw(value);
-        if (raw === null || typeof raw !== 'object') return raw;
         if (seen.has(raw)) return seen.get(raw);
         if (raw instanceof Date) return raw.toISOString();
         if (ArrayBuffer.isView(raw)) return Array.from(raw);
@@ -73,7 +71,7 @@
             const result = [];
             seen.set(raw, result);
             raw.forEach((item, index) => {
-                const clonedItem = unwrapForStorage(item, seen);
+                const clonedItem = cloneForStorage(item, seen);
                 result[index] = clonedItem === undefined ? null : clonedItem;
             });
             return result;
@@ -84,17 +82,9 @@
         Object.keys(raw).forEach(key => {
             const item = raw[key];
             if (typeof item === 'function' || typeof item === 'undefined') return;
-            result[key] = unwrapForStorage(item, seen);
+            result[key] = cloneForStorage(item, seen);
         });
         return result;
-    };
-
-    const cloneForStorage = (value) => {
-        const plainValue = unwrapForStorage(value);
-        if (typeof structuredClone === 'function') {
-            try { return structuredClone(plainValue); } catch (_) { }
-        }
-        return JSON.parse(JSON.stringify(plainValue));
     };
 
     const storageKey = (name) => `${STORAGE_PREFIX}${name}`;
@@ -102,67 +92,218 @@
     const scopedStorageKey = (name, id) => `${storageKey(name)}_${id}`;
     const legacyScopedStorageKey = (name, id) => `${legacyStorageKey(name)}_${id}`;
 
-    const dbSetTo = (targetDb, key, value, options) => new Promise((resolve, reject) => {
-        const request = targetDb.transaction(['store'], 'readwrite')
-            .objectStore('store')
-            .put(options.clone === false ? value : cloneForStorage(value), key);
-        request.onsuccess = () => resolve();
-        request.onerror = (event) => reject(event.target.error);
+    // 等整笔写入提交后再报告成功，空间不足可能在 put 成功后才触发回滚。
+    const writeStore = (database, write) => new Promise((resolve, reject) => {
+        const transaction = database.transaction('store', 'readwrite');
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error || new DOMException('写入已中止', 'AbortError'));
+        try {
+            write(transaction.objectStore('store'));
+        } catch (error) {
+            transaction.abort();
+            reject(error);
+        }
     });
 
-    const dbSet = async (key, value, options = {}) => {
+    const dbWrite = async (write, options = {}) => {
         if (writesPaused && !options.force) return;
         if (!mainDb) await initDB();
         try {
-            return await dbSetTo(mainDb, key, value, options);
+            await writeStore(mainDb, write);
         } catch (error) {
             if (!isDatabaseClosingError(error)) throw error;
             await reopenMainDB();
-            return dbSetTo(mainDb, key, value, options);
+            await writeStore(mainDb, write);
         }
     };
 
-    const dbGetFrom = (targetDb, key) => new Promise((resolve, reject) => {
-        const request = targetDb.transaction(['store'], 'readonly').objectStore('store').get(key);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = (event) => reject(event.target.error);
+    // 字符串键保留整份历史，数组键 [key, 0] 记版本和长度，[key, 1..] 只存修改的块。
+    const listRange = (key, start = 0) => IDBKeyRange.bound([key, start], [key, []], false, true);
+    const pageSize = 32;
+    const lastLists = new Map();
+    const matchesSnapshot = (value, saved) => {
+        if (value === saved) return true;
+        if (!value || !saved || typeof value !== 'object' || typeof saved !== 'object') return false;
+        if (Array.isArray(value) !== Array.isArray(saved)) return false;
+        const raw = Vue.toRaw(value);
+        const keys = Object.keys(raw);
+        if (keys.length !== Object.keys(saved).length) return false;
+        for (const key of keys) {
+            if (!matchesSnapshot(raw[key], saved[key])) return false;
+        }
+        return true;
+    };
+
+    // 每类只留最近一次快照。待写入的数据在排队前固定，失败重试不会混入后续编辑。
+    const prepareListSave = (name, id, items) => {
+        const key = scopedStorageKey(name, id);
+        const rows = Vue.toRaw(items);
+        const previous = lastLists.get(name);
+        const pages = [];
+        const changed = [];
+        for (let i = 0; i < rows.length; i += pageSize) {
+            const index = pages.length;
+            const old = previous?.key === key && previous.pages[index];
+            const end = Math.min(i + pageSize, rows.length);
+            let j = i;
+            if (old && old.length === end - i) {
+                while (j < end && matchesSnapshot(rows[j], old[j - i])) j++;
+            }
+            if (j === end) pages.push(old);
+            else {
+                pages.push(cloneForStorage(rows.slice(i, end)));
+                changed.push(index);
+            }
+        }
+        const base = previous?.key === key ? previous.version : null;
+        const version = base && !changed.length && previous.pages.length === pages.length
+            ? base : window.RPHubUtils.generateUUID();
+        const length = rows.length;
+        lastLists.set(name, { key, version, pages });
+        return () => dbWrite(store => {
+            const header = [key, 0];
+            const request = store.get(header);
+            request.onsuccess = () => {
+                const saved = request.result;
+                if (saved?.version === version) return;
+                // 首存、大批修改或基准版本变化时一次写完，避免成百上千次小写入。
+                if (!base || saved?.version !== base || changed.length > 8 || length < saved.length / 2) {
+                    store.delete(listRange(key));
+                    store.put(pages.flat(), key);
+                } else {
+                    for (const index of changed) {
+                        store.put({ start: index * pageSize, rows: pages[index] }, [key, index + 1]);
+                    }
+                    if (length < saved.length) store.delete(listRange(key, pages.length + 1));
+                }
+                store.put({ version, length }, header);
+            };
+        });
+    };
+
+    const dbSet = (key, value, options = {}) => dbWrite(store => {
+        if (Array.isArray(value)) store.delete(listRange(key));
+        store.put(options.clone === false ? value : cloneForStorage(value), key);
+    }, options);
+
+    const setStoredValues = values => dbWrite(store => {
+        for (const [name, value] of Object.entries(values)) {
+            store.put(cloneForStorage(value), storageKey(name));
+        }
     });
 
-    const dbGet = async (key) => {
+    const dbGetFrom = (targetDb, key, track) => new Promise((resolve, reject) => {
+        const store = targetDb.transaction('store', 'readonly').objectStore('store');
+        const request = store.get(key);
+        request.onsuccess = () => {
+            const value = request.result;
+            const usage = key === storageKey('token_usage_history');
+            const list = key.startsWith(storageKey('chat_')) || key.startsWith(storageKey('classic_memories_'));
+            if (!usage && !(list && Array.isArray(value))) return resolve(value);
+            const parts = store.getAll(listRange(key));
+            parts.onerror = () => reject(parts.error);
+            parts.onsuccess = () => {
+                const records = parts.result;
+                if (!records.length) return resolve(value);
+                if (usage) return resolve(records.concat(value || []));
+                value.length = records[0].length;
+                for (let i = 1; i < records.length; i++) {
+                    const { start, rows } = records[i];
+                    rows.forEach((row, offset) => { value[start + offset] = row; });
+                }
+                if (track && lastLists.get(track)?.version !== records[0].version) {
+                    const pages = [];
+                    for (let i = 0; i < value.length; i += pageSize) {
+                        pages.push(cloneForStorage(value.slice(i, i + pageSize)));
+                    }
+                    lastLists.set(track, { key, version: records[0].version, pages });
+                }
+                resolve(value);
+            };
+        };
+        request.onerror = () => reject(request.error);
+    });
+
+    const dbGet = async (key, track) => {
         if (!mainDb) await initDB();
         try {
-            return await dbGetFrom(mainDb, key);
+            return await dbGetFrom(mainDb, key, track);
         } catch (error) {
             if (!isDatabaseClosingError(error)) throw error;
             await reopenMainDB();
-            return dbGetFrom(mainDb, key);
+            return dbGetFrom(mainDb, key, track);
         }
     };
 
-    const dbGetWithLegacy = async (key, oldKey) => {
-        const value = await dbGet(key);
+    const dbGetWithLegacy = async (key, oldKey, track) => {
+        const value = await dbGet(key, track);
+        if (value?.rphDeleted) return undefined;
         if (value !== undefined || !legacyDb) return value;
         const legacyValue = await dbGetFrom(legacyDb, oldKey);
         if (legacyValue !== undefined) await dbSet(key, legacyValue);
         return legacyValue;
     };
 
-    const dbDeleteFrom = (targetDb, key) => new Promise((resolve, reject) => {
-        const request = targetDb.transaction(['store'], 'readwrite').objectStore('store').delete(key);
-        request.onsuccess = () => resolve();
-        request.onerror = (event) => reject(event.target.error);
-    });
-
     const dbDeleteWithLegacy = async (key, oldKey) => {
-        if (!mainDb) await initDB();
-        await dbDeleteFrom(mainDb, key);
-        if (legacyDb) await dbDeleteFrom(legacyDb, oldKey);
+        if (writesPaused) return;
+        await dbWrite(store => {
+            store.delete(key);
+            store.delete(listRange(key));
+        });
+        if (legacyDb) await writeStore(legacyDb, store => store.delete(oldKey));
+    };
+
+    // 大备份逐项暂存，最后在一笔事务内替换。任何写入失败，原记录整体回滚。
+    const createRestore = () => {
+        const batch = ['restore', Date.now(), window.RPHubUtils.generateUUID()];
+        const range = IDBKeyRange.bound(batch, [...batch, []]);
+        const removed = new Set();
+        const remove = (name, id) => removed.add(scopedStorageKey(name, id));
+        let count = 0;
+        const stage = (name, id, value) => dbWrite(store => {
+            if (!count) store.delete(IDBKeyRange.bound(['restore'], ['restore', Date.now() - 86400000]));
+            store.add(value, [...batch, scopedStorageKey(name, id)]);
+            count++;
+        });
+        const commit = async characters => {
+            writesPaused = true;
+            try {
+                await dbWrite(store => {
+                    for (const key of removed) {
+                        store.delete(listRange(key));
+                        // 旧数据库不在这笔事务内，保留删除标记防止旧分支重新出现。
+                        if (legacyDb) store.put({ rphDeleted: true }, key);
+                        else store.delete(key);
+                    }
+                    store.put(characters, storageKey('characters'));
+                    const request = store.openCursor(range);
+                    request.onsuccess = () => {
+                        const cursor = request.result;
+                        if (!cursor) {
+                            if (count) store.transaction.abort();
+                            return;
+                        }
+                        const key = cursor.key.at(-1);
+                        store.delete(listRange(key));
+                        store.put(cursor.value, key);
+                        cursor.delete();
+                        count--;
+                        cursor.continue();
+                    };
+                }, { force: true });
+                lastLists.clear();
+            } catch (error) {
+                writesPaused = false;
+                throw error;
+            }
+        };
+        return { stage, remove, commit, discard: () => dbWrite(store => store.delete(range)) };
     };
 
     const readStorageKeys = (targetDb) => new Promise((resolve, reject) => {
         if (!targetDb) return resolve([]);
-        const request = targetDb.transaction(['store'], 'readonly').objectStore('store').getAllKeys();
-        request.onsuccess = () => resolve(request.result.map(key => String(key)));
+        const request = targetDb.transaction('store', 'readonly').objectStore('store').getAllKeys(IDBKeyRange.upperBound([]));
+        request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
     });
 
@@ -179,16 +320,26 @@
         deleteStoredValue: (name) => dbDeleteWithLegacy(storageKey(name), legacyStorageKey(name)),
         getLegacyDb: () => legacyDb,
         getMainDb: () => mainDb,
-        getScopedStoredValue: (name, id) => dbGetWithLegacy(scopedStorageKey(name, id), legacyScopedStorageKey(name, id)),
+        getScopedStoredValue: (name, id, { track = false } = {}) =>
+            dbGetWithLegacy(scopedStorageKey(name, id), legacyScopedStorageKey(name, id), track && name),
         getStoredValue: (name) => dbGetWithLegacy(storageKey(name), legacyStorageKey(name)),
         getStorageLogicalKey,
         initDB,
         isDatabaseClosingError,
+        prepareListSave,
         readStorageKeys,
+        saveUsageRecord: record => dbWrite(store => {
+            const key = storageKey('token_usage_history');
+            if (record) store.put(cloneForStorage(record), [key, record.id]);
+            else {
+                store.delete(listRange(key));
+                store.put([], key);
+            }
+        }),
         setScopedStoredValue: (name, id, value, options = {}) => dbSet(scopedStorageKey(name, id), value, options),
-        setWritesPaused: (paused) => { writesPaused = paused; },
-        setStoredValue: (name, value, options = {}) => dbSet(storageKey(name), value, options),
-        unwrapForStorage
+        setStoredValues,
+        createRestore,
+        setStoredValue: (name, value, options = {}) => dbSet(storageKey(name), value, options)
     });
 })();
 
@@ -279,11 +430,13 @@
     // 每条总结记忆有一个持久编号（显示为 M编号），上下文、召回和正文引用共用；旧数据按轮次顺序补号。
     const flattenClassicMemories = items => (Array.isArray(items) ? items : [])
         .flatMap(memory => [...(memory?.sourceMemories || []), memory]);
-    const getNextClassicMemoryNo = items => flattenClassicMemories(items)
-        .reduce((max, memory) => Math.max(max, Number.isInteger(memory?.no) ? memory.no : 0), 0) + 1;
+    const nextMemoryNo = memories => memories.reduce((max, memory) =>
+        Number.isInteger(memory?.no) ? Math.max(max, memory.no) : max, 0) + 1;
+    const getNextClassicMemoryNo = items => nextMemoryNo(flattenClassicMemories(items));
     const numberClassicMemories = items => {
-        let next = getNextClassicMemoryNo(items);
-        flattenClassicMemories(items)
+        const memories = flattenClassicMemories(items);
+        let next = nextMemoryNo(memories);
+        memories
             .filter(memory => memory && !Number.isInteger(memory.no))
             .sort((a, b) => (a.secondaryCompressed === true) - (b.secondaryCompressed === true)
                 || (Number(a.turnStart || a.turn) || 0) - (Number(b.turnStart || b.turn) || 0)
@@ -423,19 +576,37 @@
         if (Number.isFinite(message._contextFloor)) nextMessage._contextFloor = message._contextFloor;
         if (message._preventContextMerge === true) nextMessage._preventContextMerge = true;
         if (message._classicMemory === true) nextMessage._classicMemory = true;
-        if (trackSources) nextMessage._sourceIndexes = getMessageSourceIndexes(message, index);
-        else if (Array.isArray(message._sourceIndexes)) nextMessage._sourceIndexes = getMessageSourceIndexes(message, index);
+        if (trackSources || Array.isArray(message._sourceIndexes)) {
+            nextMessage._sourceIndexes = getMessageSourceIndexes(message, index);
+        }
         if (Array.isArray(message._worldInfoEntries)) nextMessage._worldInfoEntries = message._worldInfoEntries;
         return nextMessage;
     };
 
-    const mergeConsecutiveRoleMessages = (messages, options = {}) => {
-        const {
-            mergeRoles = ['user', 'assistant'],
-            includeSystem = true,
-            trackSources = false
-        } = options;
-        const mergeRoleSet = new Set(mergeRoles);
+    const canMerge = (previous, message) => previous?.role === message.role
+        && (message.role === 'user' || message.role === 'assistant')
+        && previous._preventContextMerge !== true && message._preventContextMerge !== true;
+
+    // 只依赖角色和合并标记，流式追加正文时无需重算整段对话。
+    const getChatStats = messages => {
+        let floors = 0, turns = 0, messageCount = 0;
+        let previous = null, pendingUser = false;
+        for (const message of messages) {
+            if (!message || typeof message !== 'object' || message.role === 'system') continue;
+            if (message.role === 'user' || message.role === 'assistant') messageCount++;
+            if (canMerge(previous, message)) continue;
+            floors++;
+            previous = message;
+            if (message.role === 'user') pendingUser = true;
+            if (message.role === 'assistant' && pendingUser) {
+                turns++;
+                pendingUser = false;
+            }
+        }
+        return { floors, turns, messageCount };
+    };
+
+    const mergeConsecutiveRoleMessages = (messages, { includeSystem = true, trackSources = false } = {}) => {
         const merged = [];
         (Array.isArray(messages) ? messages : []).forEach((message, index) => {
             if (!message || typeof message !== 'object') return;
@@ -443,23 +614,17 @@
 
             const nextMessage = toPlainContextMessage(message, index, trackSources);
             const previous = merged[merged.length - 1];
-            if (previous
-                && previous.role === nextMessage.role
-                && mergeRoleSet.has(nextMessage.role)
-                && previous._preventContextMerge !== true
-                && nextMessage._preventContextMerge !== true) {
-                previous.content = [previous.content, nextMessage.content].filter(Boolean).join('\n\n');
+            if (canMerge(previous, nextMessage)) {
+                if (nextMessage.content) previous.content += (previous.content ? '\n\n' : '') + nextMessage.content;
                 if (!previous.name && nextMessage.name) previous.name = nextMessage.name;
                 if (Number.isFinite(nextMessage._contextFloor)) {
                     previous._contextFloor = Number.isFinite(previous._contextFloor)
                         ? Math.min(previous._contextFloor, nextMessage._contextFloor)
                         : nextMessage._contextFloor;
                 }
-                if (trackSources || previous._sourceIndexes || nextMessage._sourceIndexes) {
-                    previous._sourceIndexes = [
-                        ...(previous._sourceIndexes || []),
-                        ...(nextMessage._sourceIndexes || [])
-                    ];
+                if (nextMessage._sourceIndexes) {
+                    previous._sourceIndexes ??= [];
+                    for (const index of nextMessage._sourceIndexes) previous._sourceIndexes.push(index);
                 }
                 if (previous._worldInfoEntries || nextMessage._worldInfoEntries) {
                     previous._worldInfoEntries = [
@@ -489,11 +654,7 @@
         const processedMessages = alreadyPostprocessed
             ? (Array.isArray(messages) ? messages : [])
                 .filter(message => message && typeof message === 'object' && (includeSystem || message.role !== 'system'))
-                .map((message, index) => {
-                    const nextMessage = toPlainContextMessage(message, index, false);
-                    nextMessage._sourceIndexes = getMessageSourceIndexes(message, index);
-                    return nextMessage;
-                })
+                .map((message, index) => toPlainContextMessage(message, index, true))
             : getPostprocessedChatMessages(messages, { includeSystem });
 
         const turns = [];
@@ -573,7 +734,8 @@
         }
     };
 
-    const resolveWorldInfoEntries = (entries, messages, settings) => {
+    const readContent = message => message?.content || '';
+    const resolveWorldInfoEntries = (entries, messages, settings, getHistoryContent = readContent) => {
         const activeEntries = (Array.isArray(entries) ? entries : []).filter(entry => entry?.enabled !== false);
         const chatMessages = Array.isArray(messages) ? messages : [];
         const probabilityResults = new Map();
@@ -601,7 +763,7 @@
             const keys = Array.isArray(entry.keys) ? entry.keys : [];
             if (scanDepth === 0 || keys.length === 0 || !passesProbability(entry)) return;
 
-            if (!scanTexts.has(scanDepth)) scanTexts.set(scanDepth, chatMessages.slice(-scanDepth).map(message => message?.content || '').join('\n'));
+            if (!scanTexts.has(scanDepth)) scanTexts.set(scanDepth, chatMessages.slice(-scanDepth).map(getHistoryContent).join('\n'));
             const scanText = scanTexts.get(scanDepth);
             const matchedKeys = keys
                 .map(key => String(key || '').trim())
@@ -639,7 +801,8 @@
         budgetedEntries,
         triggeredEntries: triggerMap,
         postprocessedChatHistory: chatMessages,
-        worldInfoSettings
+        worldInfoSettings,
+        getHistoryContent = readContent
     }) => {
         const escapeHtml = (value) => String(value || '')
             .replace(/&/g, '&amp;')
@@ -660,7 +823,7 @@
             data.matchedKeys.forEach(key => {
                 if (key === '常驻 (Constant)') return;
                 for (let index = entryStart; index < chatMessages.length; index++) {
-                    if (!worldInfoKeyMatchesText(entry, key, chatMessages[index].content)) continue;
+                    if (!worldInfoKeyMatchesText(entry, key, getHistoryContent(chatMessages[index]))) continue;
                     if (!floorInfo.has(key)) floorInfo.set(key, new Set());
                     floorInfo.get(key).add(index + 1);
                 }
@@ -686,6 +849,33 @@
             name: getDisplayName(entry),
             triggers: getTriggerText(entry)
         }));
+        const highlightPatterns = [...floorInfo.keys()].sort((a, b) => b.length - a.length)
+            .map(key => {
+                const escapedKey = key.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+                return new RegExp(`(${escapedKey})(?![^<]*>)`, 'gi');
+            });
+        const highlightContent = (content, showRecall) => {
+            let renderedContent = escapeHtml(content);
+            highlightPatterns.forEach(pattern => {
+                renderedContent = renderedContent.replace(
+                    pattern,
+                    '<mark class="bg-yellow-200/80 text-yellow-900 border-b border-yellow-400 font-bold px-0.5 mx-px rounded shadow-sm">$1</mark>'
+                );
+            });
+            // 总结记忆的编号标签和召回片段标签一样高亮，方便对照正文里的引用。
+            renderedContent = renderedContent.replace(
+                /\[M\d{1,6}\]/g,
+                '<mark class="bg-primary-200/80 text-primary-900 border-b border-primary-400 font-bold px-1 rounded shadow-sm">$&</mark>'
+            );
+            if (showRecall) {
+                renderedContent = renderedContent.replace(
+                    /&lt;\/?(?:enhanced_memory_recall|memory_fragment)\b[\s\S]*?&gt;/g,
+                    '<mark class="bg-primary-200/80 text-primary-900 border-b border-primary-400 font-bold px-1 rounded shadow-sm">$&</mark>'
+                );
+            }
+            return renderedContent;
+        };
+
         const contextMessages = messages.map(message => {
             const injectedWorldInfos = new Map();
             (Array.isArray(message._worldInfoEntries) ? message._worldInfoEntries : []).forEach(entry => {
@@ -707,35 +897,21 @@
             const content = message.tool_calls
                 ? JSON.stringify({ content: message.content, tool_calls: message.tool_calls }, null, 2)
                 : String(message.content || '');
-            let renderedContent = escapeHtml(content);
-            Array.from(floorInfo.keys()).sort((a, b) => b.length - a.length).forEach(key => {
-                const escapedKey = key.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                renderedContent = renderedContent.replace(
-                    new RegExp(`(${escapedKey})(?![^<]*>)`, 'gi'),
-                    '<mark class="bg-yellow-200/80 text-yellow-900 border-b border-yellow-400 font-bold px-0.5 mx-px rounded shadow-sm">$1</mark>'
-                );
-            });
-            // 总结记忆的编号标签和召回片段标签一样高亮，方便对照正文里的引用。
-            renderedContent = renderedContent.replace(
-                /\[M\d{1,6}\]/g,
-                '<mark class="bg-primary-200/80 text-primary-900 border-b border-primary-400 font-bold px-1 rounded shadow-sm">$&</mark>'
-            );
-            if (isMemory || recallCount > 0) {
-                renderedContent = renderedContent.replace(
-                    /&lt;\/?(?:enhanced_memory_recall|memory_fragment)\b[\s\S]*?&gt;/g,
-                    '<mark class="bg-primary-200/80 text-primary-900 border-b border-primary-400 font-bold px-1 rounded shadow-sm">$&</mark>'
-                );
-            }
-
+            let renderedContent, worldInfoChars;
             return {
                 role: message.role,
                 name: message.name,
                 content,
-                renderedContent,
+                // 只在展开该条消息时生成高亮。
+                get renderedContent() {
+                    return renderedContent ??= highlightContent(content, isMemory || recallCount > 0);
+                },
                 // 用对话里的真实楼层号：记忆压缩会把部分楼层并掉，按顺序重新编号就和简介对不上。
                 floor: Number.isFinite(message._contextFloor) ? message._contextFloor : null,
                 // 这条消息里世界书正文占的字数，查看器把它从所在消息里拆出来单独统计。
-                worldInfoChars: worldInfoContents.reduce((total, text) => total + (content.includes(text) ? text.length : 0), 0),
+                get worldInfoChars() {
+                    return worldInfoChars ??= worldInfoContents.reduce((total, text) => total + (content.includes(text) ? text.length : 0), 0);
+                },
                 // 被记忆替换的楼层（总结和合并标记）也按记忆显示和统计，原文只算没被替换的部分。
                 isMemory: isMemory || message._classicMemory === true,
                 wiTriggers: Array.from(injectedWorldInfos.entries()).map(([name, triggers]) => ({ name, triggers }))
@@ -780,7 +956,7 @@
 
         const userTopEntries = groups.user_top;
         if (userTopEntries.length > 0) {
-            const lastUserMessage = finalMessages.slice().reverse().find(message => message.role === 'user');
+            const lastUserMessage = finalMessages.findLast(message => message.role === 'user');
             if (lastUserMessage) {
                 lastUserMessage.content = `${joinEntries(userTopEntries)}\n\n${lastUserMessage.content}`;
                 lastUserMessage._worldInfoEntries = [
@@ -792,7 +968,7 @@
 
         const assistantTopEntries = groups.assistant_top;
         if (assistantTopEntries.length > 0) {
-            const lastAssistantMessage = finalMessages.slice().reverse().find(message => message?.role === 'assistant');
+            const lastAssistantMessage = finalMessages.findLast(message => message?.role === 'assistant');
             if (lastAssistantMessage) {
                 lastAssistantMessage.content = `${joinEntries(assistantTopEntries)}\n\n${lastAssistantMessage.content}`;
                 lastAssistantMessage._worldInfoEntries = [
@@ -809,6 +985,7 @@
         buildContextViewerState,
         buildConversationTurnSnapshot,
         escapeXmlAttribute,
+        getChatStats,
         getConversationTurnAtIndexFromSnapshot,
         getPostprocessedChatMessages,
         indentXmlText,
@@ -835,7 +1012,7 @@
 
     const getConversationBodyLength = (history = []) => history.reduce((total, message) => {
         if (!['user', 'assistant'].includes(message?.role)) return total;
-        return total + window.RPHubUtils.parseCot(message.content || '').main.length;
+        return total + window.RPHubUtils.parseMessage(message).main.length;
     }, 0);
 
     const formatStoryBranchWordCount = (count) => {
@@ -1375,6 +1552,7 @@ ${content}
 
     const findUiTemplateUpdateBlock = (text) => {
         const source = String(text || '');
+        if (!/<ui_template_updates\b/i.test(source)) return null;
         const taggedCandidate = window.RPHubCardUtils.findLastUnprotectedMatch(
             source, /<ui_template_updates\b[^>]*>/i, { includeUiTemplateUpdates: true }
         );

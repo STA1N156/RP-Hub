@@ -2,35 +2,38 @@
 
 // --- Message renderer ---
 (function () {
-    const MAX_CACHE_SIZE = 2000;
+    const { createTextCache } = window.RPHubUtils;
 
     const createMessageRenderer = ({
         processRegex, replaceUserPlaceholder, createExecutableHtmlIframe, marked, DOMPurify,
         getMemoryCitationLabel, getMemoryCitationVersion
     }) => {
-        const renderedCache = new Map();
-        const frameDetectionCache = new Map();
-
-        const cacheValue = (cache, key, value) => {
-            cache.set(key, value);
-            if (cache.size > MAX_CACHE_SIZE) cache.delete(cache.keys().next().value);
-            return value;
-        };
+        const renderedCache = createTextCache();
+        const frameDetectionCache = createTextCache();
+        let lastDisplay;
 
         const clearCaches = () => {
             renderedCache.clear();
             frameDetectionCache.clear();
+            lastDisplay = null;
         };
 
         const applyDisplayRegex = (text, role, skipRegex) => {
+            // 同一条回复的宽度检测和正文渲染共用正则处理结果。
+            if (lastDisplay?.text === text && lastDisplay.role === role && lastDisplay.skipRegex === skipRegex) {
+                return lastDisplay.result;
+            }
             const replaced = replaceUserPlaceholder(text);
-            return skipRegex ? replaced : processRegex(replaced, { isDisplay: true, role });
+            const result = skipRegex ? replaced : processRegex(replaced, { isDisplay: true, role });
+            lastDisplay = { text, role, skipRegex, result };
+            return result;
         };
 
         const contentUsesHtmlFrame = (text, role = 'assistant', skipRegex = false) => {
             if (!text) return false;
             const cacheKey = `${role}_${skipRegex}_${text}`;
-            if (frameDetectionCache.has(cacheKey)) return frameDetectionCache.get(cacheKey);
+            const cached = frameDetectionCache.get(cacheKey);
+            if (cached !== undefined) return cached;
 
             const trimmed = applyDisplayRegex(text, role, skipRegex).trim();
             let usesFrame = false;
@@ -48,7 +51,7 @@
             if (!usesFrame && !trimmed.includes('```')) {
                 usesFrame = /(<!doctype html>|<html\b[^>]*>|^\s*<(style|script)\b)/i.test(trimmed);
             }
-            return cacheValue(frameDetectionCache, cacheKey, usesFrame);
+            return frameDetectionCache.remember(cacheKey, usesFrame);
         };
 
         const cleanConfig = {
@@ -203,14 +206,15 @@
             // 记忆的轮次会随删改楼层变化，带引用的回复按当前对照表缓存，轮次变了角标跟着更新。
             const citationVersion = role === 'assistant' && text.includes('[M') ? getMemoryCitationVersion() : '';
             const cacheKey = `${role}_${skipRegex}_${allowHtml}_${citationVersion}_${text}`;
-            if (renderedCache.has(cacheKey)) return renderedCache.get(cacheKey);
+            const cached = renderedCache.get(cacheKey);
+            if (cached !== undefined) return cached;
 
             let processed = role === 'assistant'
                 ? restoreCitations(applyDisplayRegex(protectCitations(text), role, skipRegex))
                 : applyDisplayRegex(text, role, skipRegex);
             if (!allowHtml) {
                 const html = DOMPurify.sanitize(marked.parse(processed, { renderer: markdownOnlyRenderer }));
-                return cacheValue(renderedCache, cacheKey, decorateHtml(html, role));
+                return renderedCache.remember(cacheKey, decorateHtml(html, role));
             }
             const trimmed = processed.trim();
             const htmlMatch = trimmed.match(/(<!doctype html>|<html\b[^>]*>)/i);
@@ -235,12 +239,12 @@
                     container.outerHTML,
                     postText.trim() ? decorateHtml(sanitizeMarkdown(postText), role) : ''
                 ].join('');
-                return cacheValue(renderedCache, cacheKey, result);
+                return renderedCache.remember(cacheKey, result);
             }
 
             if (/^\s*<(div|table|section|article|aside|header|footer|style|script)/i.test(trimmed)
                 && !trimmed.includes('```')) {
-                return cacheValue(renderedCache, cacheKey, decorateHtml(DOMPurify.sanitize(processed, cleanConfig), role));
+                return renderedCache.remember(cacheKey, decorateHtml(DOMPurify.sanitize(processed, cleanConfig), role));
             }
 
             const lowerTrimmed = trimmed.toLowerCase();
@@ -253,6 +257,9 @@
             }
 
             const html = sanitizeMarkdown(processed);
+            if (!/<pre\b|<script\b|<p\b[^>]*>\s*<|\[M|&/i.test(html)) {
+                return renderedCache.remember(cacheKey, html);
+            }
             try {
                 const documentNode = new DOMParser().parseFromString(html, 'text/html');
                 const codeBlocksChanged = replaceHtmlCodeBlocks(documentNode);
@@ -260,11 +267,11 @@
                 const panelsChanged = replaceScriptedPanels(documentNode);
                 const citationsChanged = role === 'assistant' && decorateMemoryCitations(documentNode);
                 const modified = codeBlocksChanged || paragraphsChanged || panelsChanged || citationsChanged;
-                if (modified) return cacheValue(renderedCache, cacheKey, documentNode.body.innerHTML);
+                if (modified) return renderedCache.remember(cacheKey, documentNode.body.innerHTML);
             } catch (error) {
                 console.error('Error rendering HTML preview:', error);
             }
-            return cacheValue(renderedCache, cacheKey, html);
+            return renderedCache.remember(cacheKey, html);
         };
 
         return { clearCaches, contentUsesHtmlFrame, decorateMemoryCitations, renderMarkdown };
@@ -279,17 +286,15 @@
 
     const useTokenUsage = ({
         pageSize,
-        cloneForStorage,
         confirm,
-        ensureStorage,
         generateUUID,
         getApiKey,
         getApiUrl,
         normalizeApiUsage,
-        saveStoredValue,
+        saveUsageRecord,
         toast
     }) => {
-        const tokenUsageHistory = ref([]);
+        const tokenUsageHistory = Vue.shallowRef([]);
         const tokenUsagePage = ref(1);
         const tokenUsageFilter = ref('all');
         const tokenUsageTimeFilter = ref('all');
@@ -366,16 +371,8 @@
             return `${Math.max(0.01, count / 10000).toFixed(2)}w`;
         };
 
-        let saveQueue = Promise.resolve();
-        const saveTokenUsageHistoryNow = () => {
-            const snapshot = cloneForStorage(tokenUsageHistory.value);
-            const saveTask = async () => {
-                await ensureStorage();
-                await saveStoredValue('token_usage_history', snapshot, { clone: false });
-            };
-            saveQueue = saveQueue.then(saveTask, saveTask);
-            return saveQueue;
-        };
+        const saveUsage = record => saveUsageRecord(record).catch(error =>
+            console.error('Token usage history save failed:', error));
         const fetchLatestQuota = async (record, apiKey) => {
             try {
                 const getLogKey = log => String(log?.request_id || [log?.created_at, log?.model_name, log?.prompt_tokens, log?.completion_tokens].join('|'));
@@ -397,10 +394,11 @@
                         && (!Number.isFinite(record.outputTokens) || Number(item?.completion_tokens) === record.outputTokens))
                         .sort((a, b) => Math.abs(Number(a.created_at) * 1000 - record.timestamp) - Math.abs(Number(b.created_at) * 1000 - record.timestamp))[0];
                     if (!log || !Number.isFinite(Number(log.quota))) continue;
+                    if (!tokenUsageHistory.value.includes(record)) return;
                     record.actualQuota = Number(log.quota);
                     record.usageGroup = String(log.group || '');
                     record.usageLogKey = getLogKey(log);
-                    saveTokenUsageHistoryNow().catch(error => console.error('Token usage history save failed:', error));
+                    saveUsage(record);
                     return;
                 }
             } catch (error) {
@@ -420,21 +418,31 @@
                 ...normalizeApiUsage(usage)
             });
             tokenUsageHistory.value.unshift(record);
+            Vue.triggerRef(tokenUsageHistory);
             const apiKey = String(meta.apiKey ?? getApiKey() ?? '').trim();
             if (record.apiUrl && apiKey) fetchLatestQuota(record, apiKey);
-            saveTokenUsageHistoryNow().catch(error => console.error('Token usage history save failed:', error));
+            saveUsage(record);
         };
         const clearTokenUsageHistory = () => {
             confirm('确定要清空全部 Token 用量记录吗？此操作无法撤销。', async () => {
+                const previous = tokenUsageHistory.value;
                 tokenUsageHistory.value = [];
                 tokenUsagePage.value = 1;
-                await saveTokenUsageHistoryNow();
+                try {
+                    await saveUsageRecord(null);
+                } catch {
+                    tokenUsageHistory.value = tokenUsageHistory.value.concat(previous);
+                    toast('用量记录清空失败，请重试', 'error');
+                    return;
+                }
                 toast('Token 用量记录已清空', 'success');
             });
         };
 
         watch([tokenUsageFilter, tokenUsageTimeFilter], () => { tokenUsagePage.value = 1; });
-        watch(tokenUsagePageCount, count => { tokenUsagePage.value = Math.min(tokenUsagePage.value, count); });
+        watch(() => tokenUsagePage.value > 1 && tokenUsagePageCount.value, count => {
+            if (count && tokenUsagePage.value > count) tokenUsagePage.value = count;
+        });
 
         return {
             clearTokenUsageHistory,

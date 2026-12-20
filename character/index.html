@@ -108,6 +108,15 @@
             backdrop-filter: blur(4px) !important;
         }
 
+        .workshop-tab-indicator {
+            width: calc((100% - 1rem) / 3);
+            transform: translateX(calc((100% + 0.25rem) * var(--tab-index)));
+            transition: transform 300ms var(--ease-out);
+        }
+        @media (max-width: 767px) {
+            .workshop-layout .workshop-sidebar { max-width: calc(100vw - 2.75rem); }
+        }
+
         /* Tab counts and entry numbers: quiet tabular figures that pick up the accent when active. */
         .tab-count,
         .entry-index {
@@ -346,7 +355,7 @@
     <div id="app" class="h-full min-h-0 flex flex-col" v-cloak>
         <!-- Header -->
         <header
-            class="navbar bg-base-100/80 backdrop-blur-md shadow-sm z-20 px-3 md:px-4 shrink-0 min-h-14 h-14 md:h-16 border-b border-base-200 sticky top-0">
+            class="navbar bg-base-100/80 backdrop-blur-md shadow-sm z-20 md:z-[60] px-3 md:px-4 shrink-0 min-h-14 h-14 md:h-16 border-b border-base-200 sticky top-0">
             <div class="flex-1 min-w-0 flex items-center md:pl-0">
                 <div
                     class="flex flex-1 min-w-0 max-w-[28rem] items-center gap-2 md:gap-3">
@@ -362,7 +371,7 @@
                         </svg>
                     </button>
                     <!-- 模型切换下拉栏 -->
-                    <details class="dropdown dropdown-end md:dropdown-start flex-1 min-w-0">
+                    <details class="dropdown dropdown-end md:dropdown-start flex-1 min-w-0" @keydown.esc="$event.currentTarget.open = false">
                         <summary
                             class="relative bg-base-200/50 hover:bg-base-200 py-1 px-4 rounded-xl flex items-center justify-between w-full h-[2.35rem] border border-base-200/60 backdrop-blur-md shadow-inner transition-colors list-none cursor-pointer focus:outline-none">
                             <span
@@ -759,11 +768,11 @@
                         <div role="tablist"
                             class="tabs grid-cols-3 bg-base-200/50 p-1 gap-1 w-full overflow-x-auto flex-nowrap scrollbar-hide relative rounded-xl">
                             <!-- Sliding Glider -->
-                            <div class="absolute top-1 bottom-1 bg-white shadow-sm rounded-lg transition-all duration-300 ease-out z-0"
-                                :style="gliderStyle">
+                            <div class="workshop-tab-indicator absolute left-1 top-1 bottom-1 bg-white shadow-sm rounded-lg z-0"
+                                :style="{ '--tab-index': tabs.findIndex(tab => tab.id === activeTab) }">
                             </div>
 
-                            <a v-for="(tab, index) in tabs" :key="tab.id" role="tab" ref="tabElements"
+                            <a v-for="tab in tabs" :key="tab.id" role="tab" :aria-selected="activeTab === tab.id"
                                 class="tab transition-all duration-200 whitespace-nowrap px-2 h-8 md:h-9 rounded-lg z-10 text-xs md:text-sm"
                                 :class="activeTab === tab.id ? 'text-primary font-bold' : 'text-base-content/60 hover:text-base-content/80'"
                                 @click="activeTab = tab.id">
@@ -904,7 +913,7 @@
                                                 <label
                                                     class="label font-bold text-base-content/70 text-sm uppercase tracking-wide justify-between cursor-default">
                                                     <span>开场白</span>
-                                                    <button @click="showPreview = true"
+                                                    <button @click="showPreview = true" :disabled="!currentCharacter.first_mes?.trim()"
                                                         class="btn btn-xs btn-ghost text-primary gap-1 hover:bg-primary/10">
                                                         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"
                                                             viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -927,7 +936,7 @@
 
                             <!-- World Info -->
                             <div v-show="activeTab === 'world'" class="flex flex-col gap-4 animate-fade-in">
-                                <div class="flex justify-between items-center px-1">
+                                <div class="flex flex-wrap justify-between items-center gap-2 px-1">
                                     <h3 class="font-bold text-lg flex items-center gap-2">
                                         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"
                                             viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1077,7 +1086,7 @@
 
                             <!-- Regex -->
                             <div v-show="activeTab === 'regex'" class="flex flex-col gap-4 animate-fade-in">
-                                <div class="flex justify-between items-center px-1">
+                                <div class="flex flex-wrap justify-between items-center gap-2 px-1">
                                     <h3 class="font-bold text-lg flex items-center gap-2">
                                         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"
                                             viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1601,28 +1610,6 @@ You are carrying out a fictional character card creation and editing task. Act a
                 const storageQuotaExceeded = ref(false);
                 const isAvatarLoading = ref(false);
 
-                // Tab Animation State
-                const tabElements = ref([]);
-                const gliderStyle = reactive({
-                    width: '0px',
-                    transform: 'translateX(0px)',
-                    opacity: 0
-                });
-
-                const updateGlider = () => {
-                    const activeIndex = tabs.value.findIndex(t => t.id === activeTab.value);
-                    const el = tabElements.value[activeIndex];
-                    if (el) {
-                        gliderStyle.width = `${el.offsetWidth}px`;
-                        gliderStyle.transform = `translateX(${el.offsetLeft}px)`;
-                        gliderStyle.opacity = 1;
-                    }
-                };
-
-                watch(activeTab, () => {
-                    nextTick(updateGlider);
-                });
-
                 // Persist active index
                 watch(currentCharacterIndex, (newVal) => {
                     localStorage.setItem('ai_chargen_active_index', newVal);
@@ -1872,6 +1859,13 @@ You are carrying out a fictional character card creation and editing task. Act a
                     message: '',
                     action: null
                 });
+
+                if (window.frameElement) {
+                    watch(isSidebarOpen, open => window.frameElement.toggleAttribute('data-sidebar-open', open));
+                    watch(() => showSettings.value || confirmModal.show || showCardExport.value || exportPicker.show
+                        || showDiffInputModal.value || showDiffConfirmation.value || showPreview.value,
+                        open => window.frameElement.toggleAttribute('data-overlay-open', open));
+                }
 
                 // Toast System
                 const toasts = ref([]);
@@ -2875,11 +2869,11 @@ ${FIRST_MESSAGE_FINAL_CHECKS}
                     window.triggerSlash = (text) => {
                         showToast(`触发：发送消息 "${text}"`, 'info');
                     };
-                    nextTick(() => {
-                        updateGlider();
-                        autoResize();
+                    nextTick(autoResize);
+                    document.addEventListener('pointerdown', event => {
+                        const menu = document.querySelector('header details.dropdown[open]');
+                        if (menu && !menu.contains(event.target)) menu.open = false;
                     });
-                    window.addEventListener('resize', updateGlider, { passive: true });
                 });
 
                 // Avatar Caching Logic
@@ -3500,8 +3494,6 @@ JSON 字段（世界书/正则脚本）必须输出为合法的 JSON 数组，**
                     openSelectiveExport,
                     toggleExportPickerAll,
                     confirmSelectiveExport,
-                    tabElements,
-                    gliderStyle,
                     toasts,
                     showDiffConfirmation,
                     showDiffInputModal,
