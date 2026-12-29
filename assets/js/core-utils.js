@@ -1005,7 +1005,7 @@ window.RPHubUtils = {
         imageGenBaseUrl: 'https://nai.sta1n.cn',
         defaultApiProviderId: 'sta1n',
         defaultApiConfig: Object.freeze({
-            apiUrl: 'https://sta1n.ai/v1',
+            apiUrl: 'https://cdn.sta1n.cn/v1',
             apiKey: '',
             model: '',
             qualityModel: '',
@@ -1016,7 +1016,7 @@ window.RPHubUtils = {
             Object.freeze({
                 id: 'sta1n',
                 name: 'STA1N API',
-                apiUrl: 'https://sta1n.ai/v1',
+                apiUrl: 'https://cdn.sta1n.cn/v1',
                 icon: new URL('../images/sta1n.png', document.currentScript.src).href
             }),
             Object.freeze({
